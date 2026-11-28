@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.8.1
+# PROJECT_VERSION=2.9.0-test
 # 3x-ui server bootstrap. NO database is needed or imported at this stage.
 # Intended for a NEW Ubuntu VPS. Source files must be published in the same GitHub repository.
 set -Eeuo pipefail
@@ -10,7 +10,7 @@ umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1
 
-readonly PROJECT_VERSION='2.8.1'
+readonly PROJECT_VERSION='2.9.0-test'
 readonly SSH_PORT=1335
 readonly PANEL_PORT=13350
 readonly VERIFY_MARKER=/run/3xui-ssh-verified
@@ -24,6 +24,7 @@ SSL_HOST=''
 SSL_CERT=''
 SSL_KEY=''
 PUBLIC_IPV4=''
+DUAL_STACK_REQUIRED=1  # Experimental: insist on domain A+AAAA + local IPv6 before any SSH/UFW changes
 readonly SSL_STATE_FILE=/etc/3x-ui-setup/bootstrap.env
 BACKUP_DIR=''
 SSH_USER=''
@@ -149,8 +150,8 @@ cat <<'INTRO'
 Установщик НЕ читает и НЕ восстанавливает SQLite-базу.
 Ты загрузишь её позже в панели 3x-ui через HTTPS.
 
-SSL: свой домен (если есть), иначе настоящий Let's Encrypt сертификат
-для публичного IPv4. IP-сертификаты действуют около 6 дней, обновляются
+ТЕСТОВЫЙ РЕЖИМ: обязателен домен с рабочими A + AAAA,
+доступный публичный IPv4 и IPv6. Сертификат Let's Encrypt IP-сертификаты действуют около 6 дней, обновляются
 автоматически. Нужен входящий TCP 80 от интернета для проверки ACME.
 
 Будут изменены SSH и UFW. Нужен публичный SSH-ключ, доступ к веб-консоли
@@ -173,6 +174,7 @@ case "${HAS_DOMAIN,,}" in
   n|no|н|нет|'') SSL_MODE=ip ;;
   *) die 'Ответь y или N.' ;;
 esac
+[[ "$SSL_MODE" == domain ]] || die 'В тестовом режиме IPv4+IPv6 обязателен свой домен с DNS A и AAAA. Установка по одному IP отключена.'
 read -r -p "Email для сертификатов Let's Encrypt: " SSL_EMAIL
 [[ "$SSL_EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "Укажи действительный email для Let's Encrypt."
 read -r -p 'Новый SSH-логин (латиница): ' SSH_USER
@@ -206,6 +208,8 @@ try:
 except (ValueError,AssertionError): sys.exit(1)
 PYIP
 if [[ "$SSL_MODE" == domain ]]; then
+  python3 "${SOURCE_STAGE}/db_tool.py" dualstack --domain "$SSL_DOMAIN" --ipv4 "$PUBLIC_IPV4" \
+    || die 'Обязательная проверка IPv4+IPv6 провалена; настройки SSH и UFW ещё не менялись.'
   python3 - "$SSL_DOMAIN" "$PUBLIC_IPV4" <<'PYDNS' || die 'DNS A-запись домена не указывает напрямую на IP сервера; SSL пока нельзя выпустить.'
 import socket,sys
 try:
@@ -299,6 +303,13 @@ ss -H -ltn "sport = :${SSH_PORT}" | grep -q . || die 'SSH не слушает п
 
 PHASE='UFW и Fail2ban'
 say 'Открываю нужные TCP/UDP-порты и настраиваю защиту SSH.'
+# Required dual-stack: UFW must filter both IPv4 and IPv6, without disabling SSH.
+[[ -f /etc/default/ufw ]] || die 'Нет настроек UFW.'
+if grep -q '^IPV6=' /etc/default/ufw; then
+  sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw
+else
+  printf '\nIPV6=yes\n' >> /etc/default/ufw
+fi
 ufw default deny incoming
 ufw default allow outgoing
 ufw allow 22/tcp comment 'TEMPORARY SSH access'
@@ -309,6 +320,7 @@ ufw allow 51820/udp comment 'Standalone WireGuard wg0'
 for p in 443 8444 51821 51822; do ufw allow "$p/udp" comment '3x-ui UDP inbound'; done
 ufw --force enable
 ufw status | grep -q '^Status: active' || die 'UFW не активировался.'
+ufw status | grep -Eq '443/tcp[[:space:]]+\(v6\)' || die 'Нет IPv6-правила TCP 443 в UFW.'
 install -d -m 755 /etc/fail2ban/jail.d
 cat > /etc/fail2ban/jail.d/99-3xui-sshd.local <<'JAIL'
 [sshd]
@@ -384,6 +396,7 @@ install -d -m 700 /etc/3x-ui-setup
   printf 'SSL_KEY=%q\n' "$SSL_KEY"
   printf 'SSL_EMAIL=%q\n' "$SSL_EMAIL"
   printf 'PUBLIC_IPV4=%q\n' "$PUBLIC_IPV4"
+  printf 'DUAL_STACK_REQUIRED=%q\n' "$DUAL_STACK_REQUIRED"
 } > "$SSL_STATE_FILE"
 chmod 600 "$SSL_STATE_FILE"
 
@@ -409,6 +422,10 @@ PYNGINX
 nginx -t || die 'Nginx не принял стартовую HTTPS-конфигурацию.'
 systemctl enable --now nginx
 ss -H -ltn 'sport = :443' | grep -q . || die 'Nginx не слушает TCP 443.'
+# Verify that IPv6 really reaches Nginx (not just a configured listen directive).
+BOOT6_HTTP_STATUS=$(curl --noproxy '*' -6ksS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 8 \
+  --resolve "${SSL_HOST}:443:[::1]" "https://${SSL_HOST}/") || die 'Nginx не отвечает на IPv6 TCP 443.'
+[[ "$BOOT6_HTTP_STATUS" == 200 ]] || die "По IPv6 Nginx ответил HTTP ${BOOT6_HTTP_STATUS}, ожидался 200."
 # Fail early if the ordinary public landing page is not reachable via real TLS/SNI.
 BOOT_HTTP_STATUS=$(curl -ksS -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 8 \
   --resolve "${SSL_HOST}:443:127.0.0.1" "https://${SSL_HOST}/") || die 'Стартовая страница не открывается через Nginx.'
@@ -420,7 +437,7 @@ BOOT_404_STATUS=$(curl -ksS -o /dev/null -w '%{http_code}' --connect-timeout 3 -
 
 PHASE='Самостоятельный WireGuard с двумя профилями'
 say 'Настраиваю WireGuard (UDP 51820) и создаю профили «Роутер» и «Роутер (Катя)».'
-bash /usr/local/sbin/3x-ui-wg-setup "$PUBLIC_IPV4" "$SSH_USER" || die 'WireGuard не установился. SSH 22 остаётся доступен, пока установка не завершена.'
+bash /usr/local/sbin/3x-ui-wg-setup "$SSL_HOST" "$SSH_USER" || die 'WireGuard не установился. SSH 22 остаётся доступен, пока установка не завершена.'
 
 PHASE='Подтверждение SSH на 1335'
 cat <<SSHVERIFY

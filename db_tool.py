@@ -10,12 +10,14 @@ import json
 import pathlib
 import re
 import secrets
+import socket
+import subprocess
 import sqlite3
 import sys
 import time
 from urllib.parse import urlparse
 
-PROJECT_VERSION = '2.8.1'
+PROJECT_VERSION = '2.9.0-test'
 HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$', re.I)
 PATH_RE = re.compile(r'^/[a-zA-Z0-9_./~%-]*$')
 CERT_RE = re.compile(r'^/[A-Za-z0-9_.\-/]+$')
@@ -442,15 +444,81 @@ server {{
     return d
 
 
+def check_dualstack(domain, ipv4=None, *, egress=True):
+    """Strict dual-stack preflight, read-only and independent of 3x-ui version.
+
+    This checks DNS plus the locally assigned public v6 address and v6 routing.
+    It CANNOT establish reachability from the wider Internet / a client network.
+    """
+    import ipaddress
+    try:
+        domain = public_host(domain)
+        ipaddress.ip_address(domain)
+    except ValueError:
+        pass
+    else:
+        raise ValueError('Для обязательного IPv4+IPv6 нужен домен, не числовой IP')
+    try:
+        v4 = {x[4][0] for x in socket.getaddrinfo(domain, None, family=socket.AF_INET)}
+        v6 = {x[4][0].split('%', 1)[0] for x in socket.getaddrinfo(domain, None, family=socket.AF_INET6)}
+    except OSError as exc:
+        raise ValueError(f'Ошибка DNS для {domain}: {exc}') from exc
+    if not v4 or not v6:
+        raise ValueError('Домен должен иметь и A, и AAAA (IPv4 и IPv6)')
+    if ipv4:
+        if not ipaddress.ip_address(ipv4).is_global or ipaddress.ip_address(ipv4).version != 4:
+            raise ValueError('Некорректный публичный IPv4')
+        if v4 != {ipv4}:
+            raise ValueError(f'A-записи домена не совпадают с публичным IPv4 {ipv4}: {sorted(v4)}')
+    try:
+        raw = subprocess.run(['ip','-j','-6','addr','show','scope','global'], check=True,
+                             capture_output=True, text=True, timeout=5).stdout
+        assigned = set()
+        for iface in json.loads(raw):
+            for info in iface.get('addr_info', []):
+                address = info.get('local', '')
+                if address and ipaddress.ip_address(address).is_global and not info.get('tentative'):
+                    assigned.add(str(ipaddress.ip_address(address)))
+        routes = subprocess.run(['ip','-6','route','show','default'], check=True,
+                                capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f'Не удалось проверить локальный IPv6: {exc}') from exc
+    if not assigned:
+        raise ValueError('У VPS не найден назначенный публичный IPv6')
+    if not routes.strip():
+        raise ValueError('У VPS отсутствует маршрут IPv6 по умолчанию')
+    valid_v6 = {str(ipaddress.ip_address(x)) for x in v6 if ipaddress.ip_address(x).is_global}
+    if not valid_v6 or not valid_v6.issubset(assigned):
+        raise ValueError(f'AAAA домена {sorted(v6)} не совпадает с публичным IPv6 сервера {sorted(assigned)}')
+    if egress:
+        try:
+            response = subprocess.run(['curl','-6fsS','--noproxy','*','--connect-timeout','4',
+                         '--max-time','10','https://api6.ipify.org'], check=True,
+                         capture_output=True, text=True, timeout=13).stdout.strip()
+            if not ipaddress.ip_address(response).is_global or ipaddress.ip_address(response).version != 6:
+                raise ValueError('Сервис внешнего IPv6 вернул некорректный адрес')
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ValueError(f'Нет подтверждённого исходящего доступа IPv6: {exc}') from exc
+    print('Dual-stack OK: A и AAAA корректны; IPv6 назначен серверу; IPv6-маршрут существует.' +
+          (' Исходящий IPv6 работает.' if egress else ''))
+
+
 def main():
     ap=argparse.ArgumentParser(description='Data-driven 3x-ui database preparer / Nginx generator')
-    ap.add_argument('mode',choices=['inspect','prepare','nginx'])
-    ap.add_argument('--db',required=True)
+    ap.add_argument('mode',choices=['inspect','prepare','nginx','dualstack'])
+    ap.add_argument('--db')
+    ap.add_argument('--ipv4')
+    ap.add_argument('--no-egress',action='store_true')
     ap.add_argument('--domain');ap.add_argument('--cert');ap.add_argument('--key')
     ap.add_argument('--out');ap.add_argument('--old-host')
     ap.add_argument('--disable-tuic',action='store_true')
     ap.add_argument('--http-out');ap.add_argument('--stream-out')
     args=ap.parse_args()
+    if args.mode == 'dualstack':
+        if not args.domain: ap.error('Нужен --domain')
+        check_dualstack(args.domain,args.ipv4,egress=not args.no_egress)
+        return
+    if not args.db: ap.error('Нужен --db')
     c=conn_open(args.db)
     try:
         if args.mode=='inspect':

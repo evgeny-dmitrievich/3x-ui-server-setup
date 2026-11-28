@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.8.1
+# PROJECT_VERSION=2.9.0-test
 # Install an entirely offline public landing page and the pre-import HTTPS router.
 # Invoked by setup.sh on a CLEAN VPS.
 set -Eeuo pipefail

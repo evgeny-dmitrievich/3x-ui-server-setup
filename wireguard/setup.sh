@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.8.1
+# PROJECT_VERSION=2.9.0-test
 # Install standalone, kernel WireGuard. This is intentionally separate from 3x-ui/Xray.
 set -Eeuo pipefail
 umask 077
@@ -13,16 +13,21 @@ VPN_CIDR=10.73.20.0/24
 err() { printf '[WireGuard] ОШИБКА: %s\n' "$*" >&2; exit 1; }
 say() { printf '[WireGuard] %s\n' "$*"; }
 if [[ "${1:-}" == '--help' ]]; then
-  echo 'Usage: sudo bash wireguard/setup.sh PUBLIC_IPV4 [SSH_USERNAME]'
+  echo 'Usage: sudo bash wireguard/setup.sh DOMAIN_OR_PUBLIC_IPV4 [SSH_USERNAME]'
   exit 0
 fi
-[[ $EUID -eq 0 && $# -ge 1 && $# -le 2 ]] || err 'Нужны root и публичный IPv4.'
-SERVER_IP=$1
-python3 - "$SERVER_IP" <<'PY' || err 'Неверный публичный IPv4'
+[[ $EUID -eq 0 && $# -ge 1 && $# -le 2 ]] || err 'Нужны root и домен или публичный IPv4.'
+SERVER_HOST=$1
+python3 - "$SERVER_HOST" <<'PY' || err 'Неверный адрес WireGuard endpoint'
 import ipaddress,sys
+import re
+value=sys.argv[1]
 try:
-    assert ipaddress.ip_address(sys.argv[1]).is_global and ipaddress.ip_address(sys.argv[1]).version == 4
-except (ValueError,AssertionError): sys.exit(1)
+    ip=ipaddress.ip_address(value)
+    assert ip.version == 4 and ip.is_global
+except ValueError:
+    assert re.fullmatch(r'(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}',value)
+except AssertionError: sys.exit(1)
 PY
 # Fail closed: never overwrite somebody else's wg0 or its private keys.
 [[ ! -e "$WG_DIR/wg0.conf" && ! -d "$PEERS_DIR" ]] || err 'WireGuard wg0 уже настроен. Повторная установка без перезаписи запрещена.'
@@ -61,7 +66,7 @@ DNS = 1.1.1.1, 9.9.9.9
 [Peer]
 PublicKey = ${SERVER_PUBLIC}
 PresharedKey = ${psk}
-Endpoint = ${SERVER_IP}:${PORT}
+Endpoint = ${SERVER_HOST}:${PORT}
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 PEER_CLIENT

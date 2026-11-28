@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.8.1
+# PROJECT_VERSION=2.9.0-test
 # 3x-ui setup v2: preserve panel credentials, paths, and all VPN identities.
 # Maintains the Nginx SNI routes and HTTPS certificates for the imported database.
 set -Eeuo pipefail
 umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-PROJECT_VERSION='2.8.1'
+PROJECT_VERSION='2.9.0-test'
 STATE=/etc/3x-ui-setup/bootstrap.env
 LIVE_DB=/etc/x-ui/x-ui.db
 DB_TOOL=/usr/local/lib/3x-ui-setup/db_tool.py
@@ -110,6 +110,7 @@ source "$STATE"
 OLD_HOST=${SSL_HOST:-}
 SSL_EMAIL=${SSL_EMAIL:-}
 PUBLIC_IPV4=${PUBLIC_IPV4:-}
+DUAL_STACK_REQUIRED=${DUAL_STACK_REQUIRED:-0}  # Old installs remain unchanged until explicitly enabled
 [[ -n "$OLD_HOST" && -n "$SSL_CERT" && -n "$SSL_KEY" ]] || die 'Не заполнены сведения SSL в bootstrap.env.'
 
 is_ip() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
@@ -261,6 +262,16 @@ healthcheck() {
       --resolve "${host}:443:127.0.0.1" "https://${host}/" 2>/dev/null; then
     warn 'Внешний сертификат не прошёл проверку доверия системным хранилищем CA; проверь цепочку SSL отдельно.'
   fi
+  if [[ "${DUAL_STACK_REQUIRED:-0}" == 1 ]]; then
+    local code6
+    if ! code6=$(curl --noproxy '*' -6ksS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 2 --max-time 5 --resolve "${host}:443:[::1]" \
+        "https://${host}/" 2>/dev/null); then
+      warn 'Nginx недоступен по IPv6 на TCP 443.'
+      return 1
+    fi
+    [[ "$code6" == 200 ]] || { warn "IPv6 HTTPS вернул HTTP ${code6} вместо 200."; return 1; }
+  fi
   say 'Панель отвечает через Nginx; сайт-заглушка HTTP 200 и страница 404 проверены.'
 }
 
@@ -269,6 +280,13 @@ apply_stack() {
   CURRENT_STEP='Проверка базы и Nginx'
   [[ -t 0 ]] || die 'Требуется интерактивный терминал.'
   validate_host "$new_host" || die 'Некорректный домен или IPv4.'
+  if [[ "$DUAL_STACK_REQUIRED" == 1 ]]; then
+    [[ "$new_mode" == domain ]] || die 'IPv4+IPv6 обязателен: нельзя переключаться на числовой IP.'
+    local checked_ipv4
+    checked_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
+    python3 "$DB_TOOL" dualstack --domain "$new_host" --ipv4 "$checked_ipv4" \
+      || die 'Проверка dual-stack не пройдена. Работающая база и Nginx не изменены.'
+  fi
   [[ "$new_host" != dl.google.com && "$new_host" != apple.com && "$new_host" != www.amazon.com && "$new_host" != www.samsung.com ]] || die 'Нельзя использовать домен-маскировку как публичный адрес.'
   python3 "$DB_TOOL" inspect --db "$LIVE_DB" > /dev/null || die 'Не удалось прочитать настройки панели (webPort/webBasePath) из активной базы. Проверь, завершился ли импорт.'
   [[ -s /var/www/3x-ui-landing/index.html ]] || die 'Не найдена страница-заглушка. Проверь файлы установки.' 
@@ -368,6 +386,7 @@ PY
     printf 'SSL_KEY=%q\n' "$TARGET_KEY"
     printf 'SSL_EMAIL=%q\n' "$email"
     printf 'PUBLIC_IPV4=%q\n' "$PUBLIC_IPV4"
+    printf 'DUAL_STACK_REQUIRED=%q\n' "$DUAL_STACK_REQUIRED"
   } > "${STATE}.new"
   chmod 600 "${STATE}.new"
   mv -f "${STATE}.new" "$STATE"
@@ -376,6 +395,41 @@ PY
   say "Готово! https://${TARGET_HOST}/ (сохранён прежний путь веб-панели)."
   say "Резервная копия базы: $BACKUP_DIR/live-before.db"
   say 'При изменении адреса обнови подписки в клиентских приложениях.'
+}
+
+# Opt-in on an existing VPS is READ-ONLY until all connectivity checks pass.
+# Switching the flag never restarts Nginx, Xray, WireGuard or changes client data.
+toggle_dualstack() {
+  local desired=$1 check_ipv4 code backup
+  CURRENT_STEP='Проверка экспериментального IPv4+IPv6'
+  if [[ "$desired" == 1 ]]; then
+    [[ "${SSL_MODE:-ip}" == domain ]] || die 'Для обязательного IPv4+IPv6 сначала нужен домен.'
+    check_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
+    python3 "$DB_TOOL" dualstack --domain "$OLD_HOST" --ipv4 "$check_ipv4" \
+      || die 'IPv4+IPv6 проверку не прошёл. Изменений нет.'
+    if ! code=$(curl --noproxy '*' -6ksS -o /dev/null -w '%{http_code}' \
+        --connect-timeout 3 --max-time 8 --resolve "${OLD_HOST}:443:[::1]" \
+        "https://${OLD_HOST}/" 2>/dev/null); then
+      die 'Локальный Nginx недоступен по IPv6 TCP 443. Ничего не меняем.'
+    fi
+    [[ "$code" == 200 ]] || die "Nginx по IPv6 вернул HTTP $code вместо 200. Изменений нет."
+    say 'Проверены DNS, IPv6 адрес, маршрут, исходящий IPv6 и HTTPS Nginx.'
+  fi
+  [[ "$desired" != "$DUAL_STACK_REQUIRED" ]] || { say 'Режим уже установлен; изменений нет.'; return 0; }
+  read -r -p "Подтвердить DUAL_STACK_REQUIRED=${desired} (YES): " answer
+  [[ "$answer" == YES ]] || { say 'Отменено.'; return 0; }
+  backup="${STATE}.bak-$(date +%Y%m%d-%H%M%S)-$$"
+  cp -a "$STATE" "$backup"
+  # The root-controlled state file contains shell-escaped values from our installer.
+  # Keep all old entries and replace only this explicit mode flag.
+  sed '/^DUAL_STACK_REQUIRED=/d' "$STATE" > "${STATE}.new"
+  printf 'DUAL_STACK_REQUIRED=%s\n' "$desired" >> "${STATE}.new"
+  chmod 600 "${STATE}.new"
+  mv -f "${STATE}.new" "$STATE"
+  DUAL_STACK_REQUIRED=$desired
+  say "Тестовый обязательный IPv4+IPv6: $([[ $desired == 1 ]] && echo ВКЛЮЧЁН || echo ВЫКЛЮЧЕН)."
+  say "Резервная копия состояния: $backup"
+  say 'Службы, firewall и конфигурация VPN не перезапускались.'
 }
 
 cmd=${1:-}
@@ -393,6 +447,8 @@ case "$cmd" in
 2. Удалить домен и вернуться на SSL по IP
 3. Перевыпустить SSL-сертификат текущего адреса
 4. Проверить доступность панели
+5. Проверить и включить обязательный IPv4+IPv6 (тест)
+6. Отключить обязательный IPv4+IPv6
 0. Выход
 MENU
     read -r -p 'Выбор: ' choice
@@ -404,6 +460,7 @@ MENU
         if [[ -z "$SSL_EMAIL" ]]; then read -r -p 'Email для сертификата: ' SSL_EMAIL; fi
         apply_stack change "$target" domain "$SSL_EMAIL" ;;
       2)
+        [[ "$DUAL_STACK_REQUIRED" != 1 ]] || die 'Переход на IPv4-only выключен в тестовом обязательном dual-stack режиме.'
         target=$(get_ip) || die 'Не удалось определить публичный IP.'
         if [[ -z "$SSL_EMAIL" ]]; then read -r -p 'Email для сертификата: ' SSL_EMAIL; fi
         apply_stack change "$target" ip "$SSL_EMAIL" ;;
@@ -430,6 +487,8 @@ MENU
         say 'Сертификат и доступность панели проверены.' ;;
       4)
         healthcheck "$LIVE_DB" "$OLD_HOST" || die 'Панель не прошла проверку.' ;;
+      5) toggle_dualstack 1 ;;
+      6) toggle_dualstack 0 ;;
       *) die 'Неизвестный пункт меню.' ;;
     esac
     ;;
