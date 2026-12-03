@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.0-test
+# PROJECT_VERSION=2.9.4-test-auto-sni
 # Install an entirely offline public landing page and the pre-import HTTPS router.
 # Invoked by setup.sh on a CLEAN VPS.
 set -Eeuo pipefail
 umask 022
-(($# == 5)) || { echo 'Usage: install.sh HOST CERT KEY PANEL_PORT REPO_RAW_BASE' >&2; exit 2; }
+(($# == 5 || $# == 6)) || { echo 'Usage: install.sh HOST CERT KEY PANEL_PORT REPO_RAW_BASE [ENABLE_IPV6=0|1]' >&2; exit 2; }
 HOST=$1
 CERT=$2
 KEY=$3
 PANEL_PORT=$4
 REPO_RAW_BASE=${5%/}
+ENABLE_IPV6=${6:-1}
+[[ "$ENABLE_IPV6" == 0 || "$ENABLE_IPV6" == 1 ]] || { echo "Invalid ENABLE_IPV6" >&2; exit 2; }
 [[ "$HOST" =~ ^[A-Za-z0-9.-]+$ ]] || { echo 'Invalid host' >&2; exit 2; }
 [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] || { echo 'Invalid port' >&2; exit 2; }
 [[ -f "$CERT" && -f "$KEY" ]] || { echo 'Certificate files not found' >&2; exit 2; }
@@ -67,12 +69,14 @@ server {
 }
 NGINX_BOOT_HTTP
 ln -sfn /etc/nginx/sites-available/3x-ui-bootstrap.conf /etc/nginx/sites-enabled/3x-ui-bootstrap.conf
-cat > /etc/nginx/stream.conf.d/00-3x-ui-bootstrap.conf <<'NGINX_BOOT_STREAM'
+IPV6_LISTEN=''
+[[ "$ENABLE_IPV6" == 1 ]] && IPV6_LISTEN='        listen [::]:443;'
+cat > /etc/nginx/stream.conf.d/00-3x-ui-bootstrap.conf <<NGINX_BOOT_STREAM
 # Pre-import TLS passthrough to local Nginx: panel + nature landing page.
 stream {
     server {
         listen 443;
-        listen [::]:443;
+${IPV6_LISTEN}
         proxy_pass 127.0.0.1:10446;
         proxy_connect_timeout 10s;
         proxy_timeout 1h;

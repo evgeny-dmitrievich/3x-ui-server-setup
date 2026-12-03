@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.0-test
+# PROJECT_VERSION=2.9.4-test-auto-sni
 # 3x-ui setup v2: preserve panel credentials, paths, and all VPN identities.
 # Maintains the Nginx SNI routes and HTTPS certificates for the imported database.
 set -Eeuo pipefail
 umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-PROJECT_VERSION='2.9.0-test'
+PROJECT_VERSION='2.9.4-test-auto-sni'
 STATE=/etc/3x-ui-setup/bootstrap.env
 LIVE_DB=/etc/x-ui/x-ui.db
 DB_TOOL=/usr/local/lib/3x-ui-setup/db_tool.py
@@ -25,13 +25,24 @@ TARGET_HOST=''
 TARGET_MODE=''
 TARGET_CERT=''
 TARGET_KEY=''
+TARGET_NAMES=()
+ACME_ECC_ARGS=()
 SSL_EMAIL=''
 PUBLIC_IPV4=''
+PUBLIC_IPV6=''
 BACKUP_READY=0
 SERVICE_STOPPED=0
 DB_REPLACED=0
 NGINX_CHANGED=0
 COMMITTED=0
+SNI_PREVIEW_DIR=''
+SNI_PREVIEW=''
+SNI_CHANGE_ARGS=()
+IP_AUTO_SNI=0
+IP_ROTATE_MTPROTO=0
+IP_AUTO_CANDIDATES=()
+IP_SNI_SEED=''
+IP_EXPECTED_ROUTES=''
 
 say() { printf '\n[3x-ui] %s\n' "$*"; }
 warn() { printf '\n[Внимание] %s\n' "$*" >&2; }
@@ -80,6 +91,7 @@ rollback() {
   elif (( status != 0 )); then
     warn "Остановлено на этапе '${CURRENT_STEP}'. База и Nginx не изменены."
   fi
+  [[ -z "$SNI_PREVIEW_DIR" ]] || rm -rf -- "$SNI_PREVIEW_DIR" || true
   exit "$status"
 }
 trap rollback EXIT
@@ -87,7 +99,14 @@ usage() {
   cat <<'HELP'
 Команды (от root):
   3x-ui-after-import                 После восстановления базы через панель.
+  3x-ui-after-import --auto-sni --rotate-mtproto
+      Подбор проверенных SNI при восстановлении старой доменной базы на VPS без домена.
+  3x-ui-after-import --auto-sni --rotate-mtproto --candidate www.example.org
   3x-ui-change-domain                Меню: домен, IP, сертификат, проверка.
+  3x-ui-change-sni                   Вывести список и выбрать inbound/SNI.
+  3x-ui-change-sni --set 4=top2.example.com
+  3x-ui-change-sni --set 2=top1.example.com --set 9=top3.example.com
+  3x-ui-change-sni --dry-run --set 4=top2.example.com
   3x-ui-prepare-import /path/to/db    СНАЧАЛА создаёт копию для импорта, исправляя пути TLS.
 
 Никакие логины/пароли, пути панели и UUID не меняются.
@@ -110,6 +129,7 @@ source "$STATE"
 OLD_HOST=${SSL_HOST:-}
 SSL_EMAIL=${SSL_EMAIL:-}
 PUBLIC_IPV4=${PUBLIC_IPV4:-}
+PUBLIC_IPV6=${PUBLIC_IPV6:-}
 DUAL_STACK_REQUIRED=${DUAL_STACK_REQUIRED:-0}  # Old installs remain unchanged until explicitly enabled
 [[ -n "$OLD_HOST" && -n "$SSL_CERT" && -n "$SSL_KEY" ]] || die 'Не заполнены сведения SSL в bootstrap.env.'
 
@@ -155,44 +175,114 @@ validate_cert() {
   keypub=$(openssl pkey -in "$key" -pubout -outform DER | sha256sum | cut -d' ' -f1) || return 1
   [[ "$certpub" == "$keypub" ]]
 }
-# Keep certificate issuance separate from the live DB and Nginx configuration.
-# acme.sh's renewal task retains the installed paths and reload command.
+# Require SAN coverage for every own-domain SNI in the imported database.
+# External third-party REALITY cover names never enter our ACME order.
+cert_covers_names() {
+  local name
+  validate_cert "$1" "$2" "$3" || return 1
+  for name in "${TARGET_NAMES[@]}"; do
+    if is_ip "$name" || [[ "$name" == *:* ]]; then
+      openssl x509 -in "$2" -noout -checkip "$name" 2>/dev/null | grep -q 'does match' || return 1
+    else
+      openssl x509 -in "$2" -noout -checkhost "$name" 2>/dev/null | grep -q 'does match' || return 1
+    fi
+  done
+}
+
+acme_select_lineage() {
+  ACME_ECC_ARGS=()
+  [[ -f "/root/.acme.sh/${1}_ecc/${1}.conf" ]] && ACME_ECC_ARGS=(--ecc)
+  return 0
+}
+
+# Preflight ALL SAN names before issuing; fail before database/nginx mutation.
+plan_cert_names() {
+  local domain=$1 phase=$2 ip=$3 old=$4 plan_db=${5:-$LIVE_DB} name cert_list
+  TARGET_NAMES=()
+  local opts=(cert-names --db "$plan_db" --domain "$domain")
+  if [[ "$phase" == change && "$old" != "$domain" ]]; then opts+=(--old-host "$old"); fi
+  cert_list=$(python3 "$DB_TOOL" "${opts[@]}") || die 'Не удалось прочитать SAN-имена из базы.'
+  mapfile -t TARGET_NAMES <<< "$cert_list"
+  ((${#TARGET_NAMES[@]})) || die 'Не удалось определить SAN-имена сертификата.'
+  for name in "${TARGET_NAMES[@]}"; do
+    validate_host "$name" || die "Недопустимый SNI в сертификате: $name"
+    check_dns "$name" "$ip" || die "DNS A для $name должен указывать на новый сервер $ip. Ничего не меняем."
+    if [[ "${DUAL_STACK_REQUIRED:-0}" == 1 ]]; then
+      python3 "$DB_TOOL" dualstack --domain "$name" --ipv4 "$ip" --no-egress >/dev/null ||
+        die "DNS AAAA/локальный IPv6 для $name не готов. Сертификат не выпускаем."
+    else
+      python3 "$DB_TOOL" dns-ipv4 --domain "$name" --ipv4 "$ip" >/dev/null ||
+        die "DNS для $name содержит неверную A/лишнюю AAAA: IPv4-only установка запрещена."
+    fi
+  done
+  say "Сертификат должен включать (${#TARGET_NAMES[@]}): ${TARGET_NAMES[*]}"
+}
+
+# acme.sh retains the SAN order and installed-file renewal hook.
 ensure_cert() {
-  CURRENT_STEP='Проверка/выпуск TLS-сертификата'
-  local host=$1 mode=$2 email=$3
+  CURRENT_STEP='Проверка/выпуск TLS SAN-сертификата'
+  local host=$1 mode=$2 email=$3 name ip cert_backup='' args=()
   if [[ "$mode" == ip ]]; then
     TARGET_CERT=/root/cert/ip/fullchain.pem
     TARGET_KEY=/root/cert/ip/privkey.pem
+    TARGET_NAMES=("$host")
+    if [[ "${DUAL_STACK_REQUIRED:-0}" == 1 ]]; then
+      [[ -n "$PUBLIC_IPV6" ]] || die 'В режиме IP Dual Stack не задан PUBLIC_IPV6.'
+      TARGET_NAMES+=("$PUBLIC_IPV6")
+    fi
   else
     TARGET_CERT="/root/cert/$host/fullchain.pem"
     TARGET_KEY="/root/cert/$host/privkey.pem"
+    ((${#TARGET_NAMES[@]})) || die 'Отсутствует список SAN-имён.'
   fi
-  if validate_cert "$host" "$TARGET_CERT" "$TARGET_KEY"; then
-    say "Уже имеется подходящий действительный сертификат для $host."
+  if cert_covers_names "$host" "$TARGET_CERT" "$TARGET_KEY"; then
+    say "Существующий сертификат покрывает все ${#TARGET_NAMES[@]} SAN-имён."
     return 0
   fi
   [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die 'Нужен email для выпуска сертификата.'
-  command -v ss >/dev/null || die 'Не найден ss.'
-  # For this stack nginx listens on 443 and local 10446; 80 must be free for ACME.
-  if ss -H -ltn '( sport = :80 )' | grep -q .; then die 'TCP 80 занят, автоматический выпуск сертификата остановлен.'; fi
-  if [[ "$mode" == domain ]]; then
-    local ip
-    ip=$(get_ip) || die 'Не удалось определить публичный IPv4.'
-    check_dns "$host" "$ip" || die "DNS домена $host не указывает на IP $ip."
+  command -v ss >/dev/null || die 'Не найдена команда ss.'
+  if ss -H -ltn '( sport = :80 )' | grep -q .; then
+    die 'TCP 80 занят; для ACME HTTP-01 нужен свободный порт.'
   fi
-  install -d -m 700 "$(dirname "$TARGET_CERT")"
-  say "Запрашиваю сертификат Let's Encrypt для $host; порт 80 должен быть доступен из интернета."
+  if [[ "$mode" == domain ]]; then
+    ip=$(get_ip) || die 'Не удалось определить публичный IPv4.'
+    for name in "${TARGET_NAMES[@]}"; do
+      check_dns "$name" "$ip" || die "DNS A не готов для $name ($ip)."
+      if [[ "$DUAL_STACK_REQUIRED" == 0 ]]; then
+        python3 "$DB_TOOL" dns-ipv4 --domain "$name" --ipv4 "$ip" >/dev/null ||
+          die "DNS $name не годится для IPv4-only: убери AAAA или включи Dual Stack."
+      fi
+    done
+  fi
+  cert_backup="/root/3x-ui-cert-before-$(date +%Y%m%d-%H%M%S)-$$"
+  install -d -m 700 "$cert_backup" "$(dirname "$TARGET_CERT")"
+  if [[ -s "$TARGET_CERT" ]]; then cp -a "$TARGET_CERT" "$cert_backup/fullchain.pem"; fi
+  if [[ -s "$TARGET_KEY" ]]; then cp -a "$TARGET_KEY" "$cert_backup/privkey.pem"; fi
+  say "ACME SAN: ${TARGET_NAMES[*]} (TCP 80 должен быть открыт извне)."
   "$ACME" --set-default-ca --server letsencrypt >/dev/null
   "$ACME" --register-account --server letsencrypt -m "$email" >/dev/null 2>&1 || true
-  local args=(--issue -d "$host" --standalone --server letsencrypt --httpport 80)
-  if [[ "$mode" == ip ]]; then args+=(--certificate-profile shortlived --days 6); fi
-  "$ACME" "${args[@]}" || die 'Не удалось получить сертификат. Проверь DNS/IP и внешний TCP 80.'
-  # acme.sh sometimes reports failure if its reload hook fails, even when
-  # the cert was written. Verify the actual output rather than only exit code.
-  "$ACME" --installcert -d "$host" \
-    --key-file "$TARGET_KEY" --fullchain-file "$TARGET_CERT" \
-    --reloadcmd 'systemctl reload nginx && systemctl restart x-ui' || warn 'acme.sh сообщил ошибку при установке/перезагрузке — проверяю файлы сертификата.'
-  validate_cert "$host" "$TARGET_CERT" "$TARGET_KEY" || die 'Полученный сертификат не соответствует адресу или ключу.'
+  args=(--issue --standalone --server letsencrypt --httpport 80)
+  for name in "${TARGET_NAMES[@]}"; do args+=(-d "$name"); done
+  if [[ "$mode" == ip ]]; then
+    args+=(--certificate-profile shortlived --days 3)
+  else
+    args+=(--keylength ec-256)
+  fi
+  if [[ -s "$TARGET_CERT" ]]; then args+=(--force); fi
+  "$ACME" "${args[@]}" || die 'ACME не выпустил сертификат. Проверь DNS (если есть), внешний TCP 80 и доступность IP/IPv6.'
+  acme_select_lineage "$host"
+  if [[ "$mode" == domain ]]; then ACME_ECC_ARGS=(--ecc); fi
+  if ! "$ACME" --install-cert -d "$host" "${ACME_ECC_ARGS[@]}" \
+       --key-file "$TARGET_KEY" --fullchain-file "$TARGET_CERT" \
+       --reloadcmd 'nginx -t && systemctl reload nginx && systemctl restart x-ui'; then
+    warn "acme.sh сообщил ошибку установки/перезапуска. Проверяю файлы. Backup: $cert_backup"
+  fi
+  if ! cert_covers_names "$host" "$TARGET_CERT" "$TARGET_KEY"; then
+    if [[ -s "$cert_backup/fullchain.pem" ]]; then cp -a "$cert_backup/fullchain.pem" "$TARGET_CERT"; fi
+    if [[ -s "$cert_backup/privkey.pem" ]]; then cp -a "$cert_backup/privkey.pem" "$TARGET_KEY"; fi
+    die "Новый сертификат не покрывает все SAN или ключ не совпадает. Старые файлы возвращены (при наличии). Backup: $cert_backup"
+  fi
+  say "SAN-сертификат установлен; резервная копия прежних файлов: $cert_backup"
 }
 
 # Verify real HTTP responses; allow the panel to finish starting after systemd
@@ -280,15 +370,35 @@ apply_stack() {
   CURRENT_STEP='Проверка базы и Nginx'
   [[ -t 0 ]] || die 'Требуется интерактивный терминал.'
   validate_host "$new_host" || die 'Некорректный домен или IPv4.'
+  local checked_ipv4
+  checked_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
   if [[ "$DUAL_STACK_REQUIRED" == 1 ]]; then
-    [[ "$new_mode" == domain ]] || die 'IPv4+IPv6 обязателен: нельзя переключаться на числовой IP.'
-    local checked_ipv4
-    checked_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
-    python3 "$DB_TOOL" dualstack --domain "$new_host" --ipv4 "$checked_ipv4" \
-      || die 'Проверка dual-stack не пройдена. Работающая база и Nginx не изменены.'
+    if [[ -z "$PUBLIC_IPV6" ]]; then
+      PUBLIC_IPV6=$(curl --noproxy '*' -6fsS --connect-timeout 4 --max-time 10 https://api6.ipify.org | tr -d '[:space:]') ||
+        die 'Dual Stack включён, но не удалось определить публичный IPv6.'
+      say 'PUBLIC_IPV6 определён для старой конфигурации 2.9.2; запишу его в состояние только после успешного применения.'
+    fi
+    python3 "$DB_TOOL" ip-check --ipv4 "$checked_ipv4" --ipv6 "$PUBLIC_IPV6" \
+      || die 'IPv6 проверку не пройдено. Работающая база и Nginx не изменены.'
+    if [[ "$new_mode" == domain ]]; then
+      python3 "$DB_TOOL" dualstack --domain "$new_host" --ipv4 "$checked_ipv4" \
+        || die 'Домен не прошёл A/AAAA проверку; база и Nginx не изменены.'
+    fi
   fi
   [[ "$new_host" != dl.google.com && "$new_host" != apple.com && "$new_host" != www.amazon.com && "$new_host" != www.samsung.com ]] || die 'Нельзя использовать домен-маскировку как публичный адрес.'
   python3 "$DB_TOOL" inspect --db "$LIVE_DB" > /dev/null || die 'Не удалось прочитать настройки панели (webPort/webBasePath) из активной базы. Проверь, завершился ли импорт.'
+  # Refuse to issue certificates before we know the imported SNI set has
+  # no ambiguous routes. Additional checks also run against prepared.db.
+  if [[ "$IP_AUTO_SNI" != 1 ]]; then
+  python3 "$DB_TOOL" inspect --db "${SNI_PREVIEW:-$LIVE_DB}" | python3 -c '
+import sys,json
+notes=json.load(sys.stdin)["notes"]
+bad=[x for x in notes if "конфликт маршрутов" in x or "пересечение путей" in x]
+if bad:
+    print("Маршруты импортированной базы конфликтуют: " + "; ".join(bad),file=sys.stderr)
+    sys.exit(1)
+' || die 'Исправь конфликты inbound до выпуска сертификатов и изменения Nginx.'
+  fi
   [[ -s /var/www/3x-ui-landing/index.html ]] || die 'Не найдена страница-заглушка. Проверь файлы установки.' 
   [[ -s /var/www/3x-ui-landing/404.html ]] || die 'Не найдена страница 404. Проверь файлы установки.' 
   if [[ "$phase" == after-import ]]; then
@@ -305,16 +415,60 @@ apply_stack() {
   fi
   TARGET_HOST=$new_host
   TARGET_MODE=$new_mode
-  # Check cert before we stop the live panel or touch its database.
-  ensure_cert "$TARGET_HOST" "$TARGET_MODE" "$email"
+  if [[ "$new_mode" == domain ]]; then
+    local current_ip
+    current_ip=$(get_ip) || die 'Не удалось получить публичный IPv4 для SAN.'
+    plan_cert_names "$TARGET_HOST" "$phase" "$current_ip" "$OLD_HOST" "${SNI_PREVIEW:-$LIVE_DB}"
+  else
+    TARGET_NAMES=("$TARGET_HOST")
+  fi
   [[ "$TARGET_HOST" != "$OLD_HOST" ]] && say "Адрес изменится: $OLD_HOST -> $TARGET_HOST"
   if [[ "$phase" == after-import ]]; then
     warn 'Сейчас будут настроены адреса подписок, хосты и Nginx. Логин, пароль и пути панели сохранятся.'
+    if [[ "$IP_AUTO_SNI" == 1 ]]; then
+      warn 'IP-AUTO-SNI: будет выполнен TLS-подбор внешних доменов; REALITY получит новые SNI/target и IP адрес в хостах.'
+      [[ "$IP_ROTATE_MTPROTO" != 1 ]] || warn 'MTProto: клиентские FakeTLS-секреты изменятся; 100% старых ссылок Telegram потребуется заменить.'
+    fi
+  elif [[ "$phase" == sni ]]; then
+    warn 'Будут изменены выбранные SNI, связанные хосты и Nginx. MTProto FakeTLS обновляет секреты клиентов: старые Telegram-ссылки перестанут работать.'
   else
     warn 'Сейчас будут обновлены адреса в подписках/хостах, SSL и Nginx. Существующие VPN-ключи не меняются.'
   fi
   read -r -p 'Подтвердить изменения (YES): ' ack
   [[ "$ack" == YES ]] || { say 'Отменено.'; return 0; }
+
+  # Dry-run a complete database migration against a temporary private file
+  # BEFORE certificate issuance/service stop. This prevents hazardous IP-mode
+  # domain SNI carryovers from silently making VPN profiles unusable.
+  local preflight_dir
+  preflight_dir=$(mktemp -d /root/.3x-ui-preflight.XXXXXXXX)
+  local preflight_args=(prepare --db "${SNI_PREVIEW:-$LIVE_DB}" \
+    --out "$preflight_dir/prepared.db" --domain "$TARGET_HOST" \
+    --cert "$SSL_CERT" --key "$SSL_KEY")
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    preflight_args+=(--auto-sni --sni-seed "$IP_SNI_SEED")
+    [[ "$IP_ROTATE_MTPROTO" != 1 ]] || preflight_args+=(--rotate-mtproto)
+    local candidate
+    for candidate in "${IP_AUTO_CANDIDATES[@]}"; do preflight_args+=(--candidate "$candidate"); done
+  fi
+  if [[ "$phase" == change ]]; then preflight_args+=(--old-host "$OLD_HOST"); fi
+  if ! python3 "$DB_TOOL" "${preflight_args[@]}" >/dev/null; then
+    rm -rf -- "$preflight_dir"
+    die 'Предварительная проверка восстановления базы не пройдена. Сертификат, база, nginx и службы не изменены.'
+  fi
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    IP_EXPECTED_ROUTES=$(python3 "$DB_TOOL" inspect --db "$preflight_dir/prepared.db" | python3 -c '
+import sys,json
+x=json.load(sys.stdin)
+print("\n".join("%s:%s:%s:%s" % (r["id"],r["sni"],r["port"],r["relay"])
+                for r in sorted(x["sni_routes"],key=lambda r:r["id"])))
+') || die 'Не удалось сохранить предварительный план SNI.'
+    say 'Предварительные SNI-маршруты:'
+    printf '%s\n' "$IP_EXPECTED_ROUTES"
+  fi
+  rm -rf -- "$preflight_dir"
+  # ACME may expand the public certificate, but does not touch the live database.
+  ensure_cert "$TARGET_HOST" "$TARGET_MODE" "$email"
 
   BACKUP_DIR="/root/3x-ui-stack-backup-$(date +%Y%m%d-%H%M%S)-$$"
   install -d -m 700 "$BACKUP_DIR"
@@ -331,14 +485,47 @@ with sqlite3.connect(sys.argv[1]) as src,sqlite3.connect(sys.argv[2]) as dst:
 PY
   chmod 600 "$BACKUP_DIR/live-before.db"
   CURRENT_STEP='Подготовка копии базы'
-  local prep_args=(prepare --db "$BACKUP_DIR/live-before.db" --out "$BACKUP_DIR/prepared.db" \
+  local prepared_source="$BACKUP_DIR/live-before.db"
+  if [[ "$phase" == sni ]]; then
+    python3 "$DB_TOOL" change-sni --db "$BACKUP_DIR/live-before.db" \
+      --out "$BACKUP_DIR/sni-changed.db" --domain "$TARGET_HOST" "${SNI_CHANGE_ARGS[@]}" \
+      || die 'Не удалось применить SNI к свежей копии базы.'
+    prepared_source="$BACKUP_DIR/sni-changed.db"
+  fi
+  local prep_args=(prepare --db "$prepared_source" --out "$BACKUP_DIR/prepared.db" \
     --domain "$TARGET_HOST" --cert "$TARGET_CERT" --key "$TARGET_KEY")
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    prep_args+=(--auto-sni --sni-seed "$IP_SNI_SEED")
+    [[ "$IP_ROTATE_MTPROTO" != 1 ]] || prep_args+=(--rotate-mtproto)
+    local candidate
+    for candidate in "${IP_AUTO_CANDIDATES[@]}"; do prep_args+=(--candidate "$candidate"); done
+  fi
   if [[ "$phase" == change ]]; then prep_args+=(--old-host "$OLD_HOST"); fi
   python3 "$DB_TOOL" "${prep_args[@]}"
   python3 "$DB_TOOL" inspect --db "$BACKUP_DIR/prepared.db" >/dev/null
-  python3 "$DB_TOOL" nginx --db "$BACKUP_DIR/prepared.db" --domain "$TARGET_HOST" \
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    local current_routes
+    current_routes=$(python3 "$DB_TOOL" inspect --db "$BACKUP_DIR/prepared.db" | python3 -c '
+import sys,json
+x=json.load(sys.stdin)
+print("\n".join("%s:%s:%s:%s" % (r["id"],r["sni"],r["port"],r["relay"])
+                for r in sorted(x["sni_routes"],key=lambda r:r["id"])))
+') || die 'Ошибка проверки итоговых маршрутов.'
+    [[ "$current_routes" == "$IP_EXPECTED_ROUTES" ]] ||
+      die 'Проверенные SNI изменились между предварительной и рабочей копией. Откат.'
+  fi
+  if [[ "$phase" == sni ]]; then
+    # Guard against new/removed SNI while ACME was being issued.
+    local actual_cert_names
+    actual_cert_names=$(python3 "$DB_TOOL" cert-names --db "$BACKUP_DIR/prepared.db" --domain "$TARGET_HOST")
+    [[ "$actual_cert_names" == "$(printf '%s\n' "${TARGET_NAMES[@]}")" ]] ||
+      die 'SAN-набор изменился после проверки. Выполняю откат, сертификат сохранён.'
+  fi
+  local nginx_args=(nginx --db "$BACKUP_DIR/prepared.db" --domain "$TARGET_HOST" \
     --cert "$TARGET_CERT" --key "$TARGET_KEY" \
-    --http-out "$BACKUP_DIR/http.conf" --stream-out "$BACKUP_DIR/stream.conf"
+    --http-out "$BACKUP_DIR/http.conf" --stream-out "$BACKUP_DIR/stream.conf")
+  [[ "$DUAL_STACK_REQUIRED" == 1 ]] || nginx_args+=(--no-ipv6-listener)
+  python3 "$DB_TOOL" "${nginx_args[@]}"
   # Defend against accidentally regressing to the original 502 failure.
   if grep -q 'proxy_ssl_verify on;' "$BACKUP_DIR/http.conf"; then die 'Отказ: конфиг Nginx содержит прежнюю ошибочную проверку локального SSL.'; fi
 
@@ -359,12 +546,29 @@ PY
   systemctl reload nginx || die 'Не удалось перечитать Nginx.'
   # Refresh acme.sh reload hook, including for certificates originally issued
   # by the official 3x-ui installer. Do not fail a working panel on hook errors.
-  if ! "$ACME" --installcert -d "$TARGET_HOST" \
+  acme_select_lineage "$TARGET_HOST"
+  if ! "$ACME" --install-cert -d "$TARGET_HOST" "${ACME_ECC_ARGS[@]}" \
       --key-file "$TARGET_KEY" --fullchain-file "$TARGET_CERT" \
-      --reloadcmd 'systemctl reload nginx && systemctl restart x-ui' >/dev/null 2>&1; then
+      --reloadcmd 'nginx -t && systemctl reload nginx && systemctl restart x-ui' >/dev/null 2>&1; then
     warn 'Не удалось обновить команду автопродления сертификата в acme.sh. Проверь вручную.'
   fi
   healthcheck "$LIVE_DB" "$TARGET_HOST" || die 'Панель недоступна после изменений; выполняю откат.'
+  # A 200 on the landing page is insufficient: make sure all expected
+  # nginx SNI routes are present. Actual VPN authentication still requires
+  # client-side tests on the new server.
+  python3 "$DB_TOOL" inspect --db "$LIVE_DB" > "$BACKUP_DIR/final-route-plan.json" ||
+    die 'Нельзя проверить итоговую SNI-маршрутизацию.'
+  python3 - "$BACKUP_DIR/final-route-plan.json" "$STREAM_FINAL" <<'PYROUTECHECK'
+import json,sys
+from pathlib import Path
+plan=json.loads(Path(sys.argv[1]).read_text())
+conf=Path(sys.argv[2]).read_text()
+for route in plan['sni_routes']:
+    dest=route['relay'] or route['port']
+    rule=f"{route['sni']} 127.0.0.1:{dest};"
+    if rule not in conf:
+        raise SystemExit('Missing nginx SNI route for inbound ID '+str(route['id']))
+PYROUTECHECK
 
   # Dynamically allow externally bound UDP VPN inbounds without opening arbitrary
   # TCP ports or removing existing firewall rules. Done ONLY after healthcheck.
@@ -386,6 +590,7 @@ PY
     printf 'SSL_KEY=%q\n' "$TARGET_KEY"
     printf 'SSL_EMAIL=%q\n' "$email"
     printf 'PUBLIC_IPV4=%q\n' "$PUBLIC_IPV4"
+    printf 'PUBLIC_IPV6=%q\n' "$PUBLIC_IPV6"
     printf 'DUAL_STACK_REQUIRED=%q\n' "$DUAL_STACK_REQUIRED"
   } > "${STATE}.new"
   chmod 600 "${STATE}.new"
@@ -394,7 +599,14 @@ PY
   COMMITTED=1
   say "Готово! https://${TARGET_HOST}/ (сохранён прежний путь веб-панели)."
   say "Резервная копия базы: $BACKUP_DIR/live-before.db"
-  say 'При изменении адреса обнови подписки в клиентских приложениях.'
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    warn 'После автоматического SNI-переноса обязательно обнови VPN-подписки, а для MTProto — ссылки Telegram. Проверка TLS цели не заменяет тест авторизованных клиентов.'
+  fi
+  if [[ "$phase" == sni ]]; then
+    warn 'Обнови VPN-подписки. Для MTProto выдай клиентам новые Telegram-ссылки; прежние секреты больше не действуют.'
+  else
+    say 'При изменении адреса обнови подписки в клиентских приложениях.'
+  fi
 }
 
 # Opt-in on an existing VPS is READ-ONLY until all connectivity checks pass.
@@ -403,10 +615,17 @@ toggle_dualstack() {
   local desired=$1 check_ipv4 code backup
   CURRENT_STEP='Проверка экспериментального IPv4+IPv6'
   if [[ "$desired" == 1 ]]; then
-    [[ "${SSL_MODE:-ip}" == domain ]] || die 'Для обязательного IPv4+IPv6 сначала нужен домен.'
     check_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
-    python3 "$DB_TOOL" dualstack --domain "$OLD_HOST" --ipv4 "$check_ipv4" \
+    [[ -n "$PUBLIC_IPV6" ]] || die 'В состоянии не задан PUBLIC_IPV6; переключение потребует перевыпуска IP-сертификата. Используй установщик на новом VPS.'
+    python3 "$DB_TOOL" ip-check --ipv4 "$check_ipv4" --ipv6 "$PUBLIC_IPV6" \
       || die 'IPv4+IPv6 проверку не прошёл. Изменений нет.'
+    if [[ "${SSL_MODE:-ip}" == domain ]]; then
+      python3 "$DB_TOOL" dualstack --domain "$OLD_HOST" --ipv4 "$check_ipv4" \
+        || die 'DNS A/AAAA не готов. Изменений нет.'
+    else
+      openssl x509 -in "$SSL_CERT" -noout -checkip "$PUBLIC_IPV6" 2>/dev/null | grep -q 'does match' ||
+        die 'IP-сертификат не покрывает IPv6. Нельзя включать Dual Stack без перевыпуска сертификата.'
+    fi
     if ! code=$(curl --noproxy '*' -6ksS -o /dev/null -w '%{http_code}' \
         --connect-timeout 3 --max-time 8 --resolve "${OLD_HOST}:443:[::1]" \
         "https://${OLD_HOST}/" 2>/dev/null); then
@@ -432,11 +651,88 @@ toggle_dualstack() {
   say 'Службы, firewall и конфигурация VPN не перезапускались.'
 }
 
+change_sni_menu() {
+  CURRENT_STEP='Подготовка смены SNI'
+  if [[ "${SSL_MODE:-ip}" != domain ]]; then
+    say 'Активные доменные SNI (IP-сертификат не покрывает их):'
+    python3 "$DB_TOOL" sni-list --db "$LIVE_DB"
+    die 'Без собственного домена нельзя автоматически менять REALITY/MTProto на IP как SNI. Сначала добавь домен через 3x-ui-change-domain; хосты IP и HTTP-маршруты при этом поддерживаются.'
+  fi
+  [[ -t 0 ]] || die 'Для смены SNI нужен интерактивный терминал.'
+  local dry_run=0 item id domain
+  SNI_CHANGE_ARGS=()
+  shift # discard manager subcommand name
+  while (( $# )); do
+    case "$1" in
+      --set)
+        (( $#>=2 )) || die 'После --set укажи ID=поддомен.'
+        SNI_CHANGE_ARGS+=(--set "$2")
+        shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      -h|--help) usage; return 0 ;;
+      *) die "Неизвестный параметр смены SNI: $1" ;;
+    esac
+  done
+  say 'Существующие REALITY и MTProto SNI:'
+  python3 "$DB_TOOL" sni-list --db "$LIVE_DB"
+  if ((${#SNI_CHANGE_ARGS[@]}==0)); then
+    printf '\nПример: 4=top2.%s\n' "$OLD_HOST"
+    read -r -p 'Введите ID=новый-SNI: ' item
+    [[ -n "$item" ]] || { say 'Отменено.'; return 0; }
+    SNI_CHANGE_ARGS=(--set "$item")
+  fi
+  SNI_PREVIEW_DIR=$(mktemp -d /root/.3x-ui-sni-preview.XXXXXXXX)
+  chmod 700 "$SNI_PREVIEW_DIR"
+  SNI_PREVIEW="$SNI_PREVIEW_DIR/prepared-sni.db"
+  python3 "$DB_TOOL" change-sni --db "$LIVE_DB" --out "$SNI_PREVIEW" \
+    --domain "$OLD_HOST" "${SNI_CHANGE_ARGS[@]}" || die 'Ошибка проверки смены SNI; рабочая база не изменена.'
+  say 'Предпросмотр маршрутов:'
+  python3 "$DB_TOOL" inspect --db "$SNI_PREVIEW" | python3 -c '
+import json,sys
+p=json.load(sys.stdin)
+for r in p["sni_routes"]:
+    print("ID %s: %s -> %s%s" % (r["id"],r["sni"],"relay " if r["relay"] else "port ",r["relay"] or r["port"]))
+for note in p["notes"]:
+    print("Предупреждение:",note)
+'
+  if ((dry_run)); then
+    say 'РЕЖИМ ПРОВЕРКИ: база, сертификаты и Nginx не менялись.'
+    say 'SAN-имена (проверяются по DNS при реальном применении):'
+    python3 "$DB_TOOL" cert-names --db "$SNI_PREVIEW" --domain "$OLD_HOST"
+  else
+    apply_stack sni "$OLD_HOST" domain "$SSL_EMAIL"
+  fi
+}
+
 cmd=${1:-}
 case "$cmd" in
   after-import)
-    (($#==1)) || die 'Лишние аргументы.'
+    shift
+    while (($#)); do
+      case "$1" in
+        --auto-sni) IP_AUTO_SNI=1; shift ;;
+        --rotate-mtproto) IP_ROTATE_MTPROTO=1; shift ;;
+        --candidate)
+          (($# >= 2)) || die 'Нужен домен после --candidate'
+          IP_AUTO_CANDIDATES+=("$2"); shift 2 ;;
+        *) die "Неизвестный параметр after-import: $1" ;;
+      esac
+    done
+    if [[ "$IP_AUTO_SNI" == 1 ]]; then
+      [[ "${SSL_MODE:-ip}" == ip ]] || die '--auto-sni возможен только в режиме SSL по IP.'
+      IP_SNI_SEED=$(python3 -c 'import secrets;print(secrets.token_hex(16))')
+      if [[ "$IP_ROTATE_MTPROTO" == 1 ]]; then
+        warn 'ВНИМАНИЕ: меняются секреты MTProto; старые Telegram-ссылки перестанут действовать.'
+        read -r -p 'Подтвердить ротацию MTProto (ROTATE): ' ack_rotate
+        [[ "$ack_rotate" == ROTATE ]] || die 'Отмена смены MTProto-секретов. Изменений нет.'
+      fi
+    elif [[ "$IP_ROTATE_MTPROTO" == 1 || ${#IP_AUTO_CANDIDATES[@]} -gt 0 ]]; then
+      die 'Для --rotate-mtproto/--candidate требуется --auto-sni.'
+    fi
     apply_stack after-import "$OLD_HOST" "${SSL_MODE:-ip}" "$SSL_EMAIL"
+    ;;
+  change-sni)
+    change_sni_menu "$@"
     ;;
   change-domain)
     (($#==1)) || die 'Лишние аргументы.'
@@ -460,7 +756,6 @@ MENU
         if [[ -z "$SSL_EMAIL" ]]; then read -r -p 'Email для сертификата: ' SSL_EMAIL; fi
         apply_stack change "$target" domain "$SSL_EMAIL" ;;
       2)
-        [[ "$DUAL_STACK_REQUIRED" != 1 ]] || die 'Переход на IPv4-only выключен в тестовом обязательном dual-stack режиме.'
         target=$(get_ip) || die 'Не удалось определить публичный IP.'
         if [[ -z "$SSL_EMAIL" ]]; then read -r -p 'Email для сертификата: ' SSL_EMAIL; fi
         apply_stack change "$target" ip "$SSL_EMAIL" ;;

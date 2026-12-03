@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.0-test
+# PROJECT_VERSION=2.9.4-test-auto-sni
 # CLI for root-only WireGuard profiles, exporting via authenticated SSH account.
 set -Eeuo pipefail
 umask 077

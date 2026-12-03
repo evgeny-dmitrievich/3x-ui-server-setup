@@ -6,14 +6,14 @@ from pathlib import Path
 
 root=Path(__file__).resolve().parents[1]
 scripts=['setup.sh','prepare-import.sh',
-         'configure-after-import.sh','change-domain.sh','stack-manager.sh','update-import-tools.sh',
+         'configure-after-import.sh','change-domain.sh','change-sni.sh','stack-manager.sh','update-import-tools.sh',
          'landing/install.sh','wireguard/setup.sh','wireguard/manage.sh']
 for name in scripts:
     assert (root/name).is_file(), name
     subprocess.run(['bash','-n',str(root/name)],check=True)
 for name in ['db_tool.py']:
     ast.parse((root/name).read_text())
-for name in ['test_dynamic_inbounds.py','test_bootstrap.py','test_healthcheck_mock.py','test_pre_import.py']:
+for name in ['test_dynamic_inbounds.py','test_bootstrap.py','test_healthcheck_mock.py','test_pre_import.py','test_migration_san_hosts.py','test_change_sni.py','test_ip_modes.py','test_auto_sni_ip.py']:
     ast.parse((root/'tests'/name).read_text())
 for name in ['landing/index.html','landing/404.html','.gitignore','README.md']:
     assert (root/name).is_file(), name
@@ -37,9 +37,19 @@ assert 'proxy_set_header Connection $connection_upgrade;' in db
 assert 'webBasePath' in db and 'webPort' in db
 assert 'ssl_preread on;' in db
 assert 'get_snis' in db and 'http_route' in db and 'udp_ports' in db
+assert 'cert-names' in db and 'validate_mtproto_clients' in db and 'update_hosts' in db
+assert 'assert_routes_unambiguous' in db and 'cert_covers_names' in manager
+assert '--keylength ec-256' in manager and '--ecc' in manager
+assert 'plan_cert_names' in manager and 'TARGET_NAMES' in manager
 assert '3x-ui-after-import' in setup
 assert '3x-ui-prepare-import' in setup
 assert '3x-ui-change-domain' in setup
+assert '3x-ui-change-sni' in setup
+assert 'change-sni' in db and 'change_snis' in db
+assert 'replace_ip_only_snis' in db and 'verify_cover_tls' in db
+assert '--auto-sni' in pre and '--rotate-mtproto' in pre
+assert '--auto-sni' in manager and '--rotate-mtproto' in manager
+assert 'IP_EXPECTED_ROUTES' in manager and 'IP_SNI_SEED' in manager
 assert 'x-ui setting -username' not in manager
 assert 'SSH_PORT=1335' in setup
 assert 'PORT=51820' in (root/'wireguard/setup.sh').read_text()

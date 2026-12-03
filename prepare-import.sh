@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.0-test
+# PROJECT_VERSION=2.9.4-test-auto-sni
 # Stage a copy of a foreign 3x-ui SQLite backup BEFORE panel restore.
 # Never change /etc/x-ui/x-ui.db, active nginx, WireGuard, or SSH.
 set -Eeuo pipefail
@@ -15,6 +15,9 @@ usage() {
 Применение:
   sudo 3x-ui-prepare-import /home/evgen/source.db
   sudo 3x-ui-prepare-import --disable-tuic /home/evgen/source.db
+  sudo 3x-ui-prepare-import --disable-domain-sni /home/evgen/source.db
+  sudo 3x-ui-prepare-import --auto-sni --rotate-mtproto /home/evgen/source.db
+  sudo 3x-ui-prepare-import --auto-sni --rotate-mtproto --candidate www.example.org /home/evgen/source.db
 
 Создаёт НОВЫЙ приватный SQLite-файл рядом с исходным, не импортируя
 его в панель. Второй вариант ВРЕМЕННО отключает все TUIC,
@@ -25,7 +28,22 @@ USAGE
 [[ $EUID -eq 0 ]] || { echo 'Запусти через sudo.' >&2; exit 1; }
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then usage; exit 0; fi
 DISABLE_TUIC=0
-if [[ ${1:-} == --disable-tuic ]]; then DISABLE_TUIC=1; shift; fi
+DISABLE_DOMAIN_SNI=0
+AUTO_SNI=0
+ROTATE_MTPROTO=0
+CANDIDATES=()
+while (($#)); do
+  case "$1" in
+    --disable-tuic) DISABLE_TUIC=1; shift ;;
+    --disable-domain-sni) DISABLE_DOMAIN_SNI=1; shift ;;
+    --auto-sni) AUTO_SNI=1; shift ;;
+    --rotate-mtproto) ROTATE_MTPROTO=1; shift ;;
+    --candidate)
+      (($# >= 2)) || { echo 'После --candidate укажи домен.' >&2; exit 2; }
+      CANDIDATES+=("$2"); shift 2 ;;
+    *) break ;;
+  esac
+done
 [[ $# == 1 ]] || { usage; exit 2; }
 [[ -r "$STATE" && -f "$TOOL" ]] || { echo 'Файлы установки не найдены.' >&2; exit 1; }
 python3 -m py_compile "$TOOL" || { echo 'db_tool.py содержит синтаксическую ошибку.' >&2; exit 1; }
@@ -42,6 +60,25 @@ DEST="${SRC%.*}-prepared-$(date +%Y%m%d-%H%M%S).db"
 [[ ! -e "$DEST" ]] || { echo 'Выходной файл уже существует.' >&2; exit 1; }
 args=(prepare --db "$SRC" --out "$DEST" --domain "$SSL_HOST" --cert "$SSL_CERT" --key "$SSL_KEY")
 if (( DISABLE_TUIC )); then args+=(--disable-tuic); fi
+if (( AUTO_SNI )); then
+  [[ "${SSL_MODE:-ip}" == ip ]] || { echo '--auto-sni возможен только в режиме IP.' >&2; exit 1; }
+  (( ! DISABLE_DOMAIN_SNI )) || { echo '--auto-sni нельзя совмещать с --disable-domain-sni' >&2; exit 1; }
+  args+=(--auto-sni)
+  if (( ROTATE_MTPROTO )); then
+    [[ -t 0 ]] || { echo 'Для MTProto требуется интерактивное подтверждение.' >&2; exit 1; }
+    echo 'При смене MTProto секретов ВСЕ старые Telegram-ссылки перестанут работать.'
+    read -r -p 'Подтвердить (ROTATE): ' confirmation
+    [[ "$confirmation" == ROTATE ]] || { echo 'Отменено.' >&2; exit 1; }
+    args+=(--rotate-mtproto)
+  fi
+  for candidate in "${CANDIDATES[@]}"; do args+=(--candidate "$candidate"); done
+elif (( ROTATE_MTPROTO || ${#CANDIDATES[@]} )); then
+  echo '--rotate-mtproto/--candidate требуют --auto-sni.' >&2; exit 1
+fi
+if (( DISABLE_DOMAIN_SNI )); then
+  [[ "${SSL_MODE:-ip}" == ip ]] || { echo '--disable-domain-sni доступен только в режиме SSL по IP.' >&2; exit 1; }
+  args+=(--disable-domain-sni)
+fi
 python3 "$TOOL" "${args[@]}" || { rm -f -- "$DEST"; exit 1; }
 chmod 600 "$DEST"
 # Make the generated file downloadable over SFTP by the user who ran sudo,
@@ -56,6 +93,12 @@ python3 "$TOOL" inspect --db "$DEST" >/dev/null
 printf '\n[3x-ui] Готов файл для импорта: %s\n' "$DEST"
 printf '[3x-ui] Исходная база не изменена. Работающая панель не затронута.\n'
 if (( DISABLE_TUIC )); then
-  printf '[3x-ui] TUIC 8444 временно выключен; позже можно включить в панели.\n'
+  printf '[3x-ui] TUIC временно выключен; позже можно включить в панели.\n'
+fi
+if (( AUTO_SNI )); then
+  printf '[3x-ui] Несовместимые SNI заменены проверенными TLS-кандидатами в подготовленной копии; необходимы новые ссылки клиентов.\n'
+fi
+if (( DISABLE_DOMAIN_SNI )); then
+  printf '[3x-ui] Несовместимые REALITY/MTProto с прежним доменным SNI выключены только в подготовленной копии; ключи сохранены.\n'
 fi
 printf '[3x-ui] Импортируй подготовленный файл в веб-панели через Backup/Restore, затем запусти sudo 3x-ui-after-import.\n'
