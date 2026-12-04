@@ -5,7 +5,7 @@ import subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 source=(root/'stack-manager.sh').read_text()
 start=source.index('healthcheck() {')
-end=source.index('\napply_stack() {',start)
+end=source.index('\nsubscription_check() {',start)
 func=source[start:end]
 script=r'''#!/usr/bin/env bash
 set -u

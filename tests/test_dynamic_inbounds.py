@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory() as td:
         assert 'root /var/www/3x-ui-landing' in h
         assert 'example.org 127.0.0.1:13133' in st
         if size>=10:
-            assert 'www.amazon.com' in st and 'www.samsung.com' in st
+            assert 'www.amazon.com' in st
             assert 'proxy_protocol on;' in st
         if size==15:
             assert 'additional-' in h

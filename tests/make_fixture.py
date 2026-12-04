@@ -25,7 +25,7 @@ def insert(i,protocol,port,net='',security='none',extra=None,conf=None,enabled=1
     stream={'network':net,'security':security}
     if extra:stream.update(extra)
     c.execute('INSERT INTO inbounds VALUES (?,?,?,?,?,?,?,?,?,?)',(
-        i,protocol,port,enabled, '127.0.0.1' if net in ('ws','xhttp','grpc') or protocol=='mtproto' else '',
+        i,protocol,port,enabled, '127.0.0.1' if net in ('ws','xhttp','grpc') else '',
         '🌳 Произвольное название '+str(i),json.dumps(conf or {},ensure_ascii=False),
         json.dumps(stream,ensure_ascii=False),1000+i,2000+i))
 
@@ -41,7 +41,7 @@ insert(5,'vmess',10452,'ws',extra={'wsSettings':{'path':'/ws-vmess'}})
 insert(6,'tuic',8444,conf={'server':{'certificate':'/old/cert.pem','private_key':'/old/key.pem','sni':'203.0.113.42'}})
 insert(7,'amneziawg',51821)
 insert(8,'amneziawg',51822)
-insert(9,'mtproto',10445,conf={'fakeTlsDomain':'www.samsung.com','proxyProtocolListener':True})
+insert(9,'shadowsocks',10445)
 insert(10,'trojan',10453,'grpc',extra={'grpcSettings':{'serviceName':'trojan-example'}})
 for i in (2,3,5,9,10):
     c.execute('INSERT INTO hosts VALUES (?,?,?,?,?,?,?,?,?,?)',

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.4-test-auto-sni
+# PROJECT_VERSION=2.9.6-test-service-checks
 # 3x-ui server bootstrap. NO database is needed or imported at this stage.
 # Intended for a NEW Ubuntu VPS. Full source bundle available via --local or GitHub.
 set -Eeuo pipefail
@@ -10,7 +10,7 @@ umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1
 
-readonly PROJECT_VERSION='2.9.4-test-auto-sni'
+readonly PROJECT_VERSION='2.9.6-test-service-checks'
 readonly SSH_PORT=1335
 readonly PANEL_PORT=13350
 readonly VERIFY_MARKER=/run/3xui-ssh-verified
@@ -49,8 +49,8 @@ Nginx (443 -> HTTPS-панель + сайт о природе), SSH 1335, UFW и
   sudo 3x-ui-after-import
 В доменном режиме после импорта дополняет SAN собственными SNI.
 В IP-режиме не подменяет доменные SNI числовым адресом.
-Опционально: после импорта базы sudo 3x-ui-after-import --auto-sni --rotate-mtproto
-(проверка внешних TLS SNI, подтверждение перед сменой MTProto-секретов).
+Опционально: после импорта базы sudo 3x-ui-after-import --auto-sni
+(проверка внешних TLS SNI для REALITY).
 Порт 80 должен быть доступен снаружи для выдачи и продления сертификата.
 
 Важное: только ЧИСТЫЙ Ubuntu 22.04 или 24.04 VPS, c веб-консолью провайдера.
@@ -559,15 +559,15 @@ cat <<END
    Если TUIC мешает старту Xray, после проверки журналов:
    sudo 3x-ui-prepare-import --disable-tuic /home/USER/source.db
    (Временно отключает TUIC, сохраняя клиентов.)
-   Для бездоменного IP-VPS при конфликте старых REALITY/MTProto:
+   Для бездоменного IP-VPS при конфликте старых REALITY:
    sudo 3x-ui-prepare-import --disable-domain-sni /home/USER/source.db
    (Несовместимые inbound временно выключены, клиенты/ключи сохранены.)
 
 3) Только ПОСЛЕ успешного импорта выполни НА СЕРВЕРЕ:
    sudo 3x-ui-after-import
-   При наличии домена расширяет SAN для своих SNI (top1/top2/top3).
+   При наличии домена расширяет SAN для своих SNI (например, top1/top2).
    Без домена не подменяет SNI IP-адресом: сначала проверит безопасность
-   REALITY/MTProto, при несовместимости укажет на режим подготовки копии.
+   REALITY, при несовместимости укажет на режим подготовки копии.
 
 4) В любой момент можно изменить домен или вернуться на IP (после проверок):
    sudo 3x-ui-change-domain

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.4-test-auto-sni
+# PROJECT_VERSION=2.9.6-test-service-checks
 # 3x-ui setup v2: preserve panel credentials, paths, and all VPN identities.
 # Maintains the Nginx SNI routes and HTTPS certificates for the imported database.
 set -Eeuo pipefail
 umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-PROJECT_VERSION='2.9.4-test-auto-sni'
+PROJECT_VERSION='2.9.6-test-service-checks'
 STATE=/etc/3x-ui-setup/bootstrap.env
 LIVE_DB=/etc/x-ui/x-ui.db
 DB_TOOL=/usr/local/lib/3x-ui-setup/db_tool.py
@@ -36,13 +36,15 @@ DB_REPLACED=0
 NGINX_CHANGED=0
 COMMITTED=0
 SNI_PREVIEW_DIR=''
+PREFLIGHT_DIR=''
 SNI_PREVIEW=''
 SNI_CHANGE_ARGS=()
 IP_AUTO_SNI=0
-IP_ROTATE_MTPROTO=0
 IP_AUTO_CANDIDATES=()
 IP_SNI_SEED=''
 IP_EXPECTED_ROUTES=''
+PREVIOUS_HTTP_PORT=''
+SUB_DOMAIN_OVERRIDE=''
 
 say() { printf '\n[3x-ui] %s\n' "$*"; }
 warn() { printf '\n[Внимание] %s\n' "$*" >&2; }
@@ -72,6 +74,7 @@ restore_configs() {
 rollback() {
   local status=$?
   trap - EXIT
+  if [[ -n "$PREFLIGHT_DIR" ]]; then rm -rf -- "$PREFLIGHT_DIR"; fi
   if (( status != 0 && BACKUP_READY && ! COMMITTED )); then
     warn "Откат после ошибки на этапе '${CURRENT_STEP}'. Копии: $BACKUP_DIR"
     if (( DB_REPLACED )); then
@@ -99,13 +102,15 @@ usage() {
   cat <<'HELP'
 Команды (от root):
   3x-ui-after-import                 После восстановления базы через панель.
-  3x-ui-after-import --auto-sni --rotate-mtproto
+  3x-ui-after-import --auto-sni
       Подбор проверенных SNI при восстановлении старой доменной базы на VPS без домена.
-  3x-ui-after-import --auto-sni --rotate-mtproto --candidate www.example.org
+  3x-ui-after-import --auto-sni --candidate www.example.org
+  3x-ui-after-import --sub-domain subscriptions.example.org
+  3x-ui-after-import --previous-http-port 14005
   3x-ui-change-domain                Меню: домен, IP, сертификат, проверка.
   3x-ui-change-sni                   Вывести список и выбрать inbound/SNI.
   3x-ui-change-sni --set 4=top2.example.com
-  3x-ui-change-sni --set 2=top1.example.com --set 9=top3.example.com
+  3x-ui-change-sni --set 2=top1.example.com --set 4=top2.example.com
   3x-ui-change-sni --dry-run --set 4=top2.example.com
   3x-ui-prepare-import /path/to/db    СНАЧАЛА создаёт копию для импорта, исправляя пути TLS.
 
@@ -291,7 +296,9 @@ ensure_cert() {
 # print private panel/subscription URLs or credentials in diagnostics.
 healthcheck() {
   CURRENT_STEP='Проверка веб-панели'
-  local db=$1 host=$2 port base code status start ready=0 attempt=0
+  local db=$1 host=$2 port base code status start ready=0 attempt=0 web_host
+  web_host=$(python3 "$DB_TOOL" inspect --db "$db" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("web_domain",""))') || return 1
+  [[ -n "$web_host" ]] || web_host=$host
   port=$(python3 "$DB_TOOL" inspect --db "$db" | python3 -c 'import json,sys; print(json.load(sys.stdin)["web_port"])') || return 1
   base=$(python3 "$DB_TOOL" inspect --db "$db" | python3 -c 'import json,sys; print(json.load(sys.stdin)["web_path"])') || return 1
 
@@ -324,8 +331,8 @@ healthcheck() {
   # Validate the full path through the Nginx TCP/SNI router to this panel.
   # --noproxy is important if the server has HTTPS_PROXY set in its environment.
   if ! code=$(curl --noproxy '*' -ksS -o /dev/null -w '%{http_code}' \
-      --connect-timeout 2 --max-time 5 --resolve "${host}:443:127.0.0.1" \
-      "https://${host}${base}" 2>/dev/null); then
+      --connect-timeout 2 --max-time 5 --resolve "${web_host}:443:127.0.0.1" \
+      "https://${web_host}${base}" 2>/dev/null); then
     warn 'Не удалось соединиться с панелью через Nginx/TCP 443.'
     return 1
   fi
@@ -365,6 +372,25 @@ healthcheck() {
   say 'Панель отвечает через Nginx; сайт-заглушка HTTP 200 и страница 404 проверены.'
 }
 
+subscription_check() {
+  local db=$1 host=$2 sub_host sub_port path code plan
+  plan=$(python3 "$DB_TOOL" inspect --db "$db") || return 1
+  sub_port=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("sub_port") or "")' <<< "$plan") || return 1
+  [[ -n "$sub_port" ]] || { say 'Подписки: порт не настроен.'; return 0; }
+  sub_host=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("sub_domain") or "")' <<< "$plan") || return 1
+  [[ -n "$sub_host" ]] || sub_host=$host
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if code=$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
+        --resolve "${sub_host}:443:127.0.0.1" "https://${sub_host}${path}" 2>/dev/null); then
+      say "Подписки: HTTPS HTTP $code (запрос без клиентского токена, не тест выдачи подписки)."
+      if [[ "$code" =~ ^5 ]]; then warn 'Подписки: ошибка upstream; проверь службу.'; fi
+    else
+      warn 'Подписки: HTTPS не ответил или сертификат не прошёл проверку.'
+    fi
+  done < <(python3 -c 'import json,sys; print("\n".join(json.load(sys.stdin).get("sub_paths",[])))' <<< "$plan")
+}
+
 apply_stack() {
   local phase=$1 new_host=$2 new_mode=$3 email=$4
   CURRENT_STEP='Проверка базы и Nginx'
@@ -401,8 +427,8 @@ if bad:
   fi
   [[ -s /var/www/3x-ui-landing/index.html ]] || die 'Не найдена страница-заглушка. Проверь файлы установки.' 
   [[ -s /var/www/3x-ui-landing/404.html ]] || die 'Не найдена страница 404. Проверь файлы установки.' 
-  if [[ "$phase" == after-import ]]; then
-    # Re-imports are normal, so after-import is deliberately idempotent.
+  if [[ "$phase" == after-import || ( "$phase" == change && "$new_mode" == domain ) ]]; then
+    # A domain can be activated directly from our managed bootstrap.
     if [[ ! -f "$STREAM_FINAL" || ! -f "$HTTP_CONF" ]]; then
       [[ -f "$STREAM_BOOT" && -L "$HTTP_BOOT_LINK" ]] || die 'Нет ни управляемой, ни временной конфигурации Nginx; чужую конфигурацию не перезаписываем.'
     fi
@@ -415,22 +441,22 @@ if bad:
   fi
   TARGET_HOST=$new_host
   TARGET_MODE=$new_mode
-  if [[ "$new_mode" == domain ]]; then
-    local current_ip
-    current_ip=$(get_ip) || die 'Не удалось получить публичный IPv4 для SAN.'
-    plan_cert_names "$TARGET_HOST" "$phase" "$current_ip" "$OLD_HOST" "${SNI_PREVIEW:-$LIVE_DB}"
-  else
-    TARGET_NAMES=("$TARGET_HOST")
+  local previous_port_args=() managed_port
+  if [[ -z "$PREVIOUS_HTTP_PORT" && -f "$STREAM_FINAL" ]]; then
+    managed_port=$(sed -nE 's/^[[:space:]]*default 127\.0\.0\.1:([0-9]+);[[:space:]]*$/\1/p' "$STREAM_FINAL")
+    if [[ "$managed_port" =~ ^[0-9]+$ ]]; then PREVIOUS_HTTP_PORT=$managed_port; fi
   fi
+  if [[ -n "$PREVIOUS_HTTP_PORT" ]]; then previous_port_args+=(--previous-http-port "$PREVIOUS_HTTP_PORT"); fi
+  TARGET_NAMES=("$TARGET_HOST") # actual SAN is derived from the validated prepared copy below
   [[ "$TARGET_HOST" != "$OLD_HOST" ]] && say "Адрес изменится: $OLD_HOST -> $TARGET_HOST"
   if [[ "$phase" == after-import ]]; then
     warn 'Сейчас будут настроены адреса подписок, хосты и Nginx. Логин, пароль и пути панели сохранятся.'
+    [[ -z "$SUB_DOMAIN_OVERRIDE" ]] || say "Новый адрес подписок: $SUB_DOMAIN_OVERRIDE (адрес панели не меняется принудительно)."
     if [[ "$IP_AUTO_SNI" == 1 ]]; then
       warn 'IP-AUTO-SNI: будет выполнен TLS-подбор внешних доменов; REALITY получит новые SNI/target и IP адрес в хостах.'
-      [[ "$IP_ROTATE_MTPROTO" != 1 ]] || warn 'MTProto: клиентские FakeTLS-секреты изменятся; 100% старых ссылок Telegram потребуется заменить.'
     fi
   elif [[ "$phase" == sni ]]; then
-    warn 'Будут изменены выбранные SNI, связанные хосты и Nginx. MTProto FakeTLS обновляет секреты клиентов: старые Telegram-ссылки перестанут работать.'
+    warn 'Будут изменены выбранные SNI, связанные хосты и Nginx.'
   else
     warn 'Сейчас будут обновлены адреса в подписках/хостах, SSL и Nginx. Существующие VPN-ключи не меняются.'
   fi
@@ -442,16 +468,18 @@ if bad:
   # domain SNI carryovers from silently making VPN profiles unusable.
   local preflight_dir
   preflight_dir=$(mktemp -d /root/.3x-ui-preflight.XXXXXXXX)
+  PREFLIGHT_DIR=$preflight_dir
   local preflight_args=(prepare --db "${SNI_PREVIEW:-$LIVE_DB}" \
     --out "$preflight_dir/prepared.db" --domain "$TARGET_HOST" \
     --cert "$SSL_CERT" --key "$SSL_KEY")
   if [[ "$IP_AUTO_SNI" == 1 ]]; then
     preflight_args+=(--auto-sni --sni-seed "$IP_SNI_SEED")
-    [[ "$IP_ROTATE_MTPROTO" != 1 ]] || preflight_args+=(--rotate-mtproto)
     local candidate
     for candidate in "${IP_AUTO_CANDIDATES[@]}"; do preflight_args+=(--candidate "$candidate"); done
   fi
   if [[ "$phase" == change ]]; then preflight_args+=(--old-host "$OLD_HOST"); fi
+  preflight_args+=("${previous_port_args[@]}")
+  if [[ -n "$SUB_DOMAIN_OVERRIDE" ]]; then preflight_args+=(--sub-domain "$SUB_DOMAIN_OVERRIDE"); fi
   if ! python3 "$DB_TOOL" "${preflight_args[@]}" >/dev/null; then
     rm -rf -- "$preflight_dir"
     die 'Предварительная проверка восстановления базы не пройдена. Сертификат, база, nginx и службы не изменены.'
@@ -466,7 +494,12 @@ print("\n".join("%s:%s:%s:%s" % (r["id"],r["sni"],r["port"],r["relay"])
     say 'Предварительные SNI-маршруты:'
     printf '%s\n' "$IP_EXPECTED_ROUTES"
   fi
+  if [[ "$TARGET_MODE" == domain ]]; then
+    # Recalculate from the prepared copy: actual service aliases, not just imported SNI.
+    plan_cert_names "$TARGET_HOST" after-import "$checked_ipv4" "$OLD_HOST" "$preflight_dir/prepared.db"
+  fi
   rm -rf -- "$preflight_dir"
+  PREFLIGHT_DIR=''
   # ACME may expand the public certificate, but does not touch the live database.
   ensure_cert "$TARGET_HOST" "$TARGET_MODE" "$email"
 
@@ -496,11 +529,12 @@ PY
     --domain "$TARGET_HOST" --cert "$TARGET_CERT" --key "$TARGET_KEY")
   if [[ "$IP_AUTO_SNI" == 1 ]]; then
     prep_args+=(--auto-sni --sni-seed "$IP_SNI_SEED")
-    [[ "$IP_ROTATE_MTPROTO" != 1 ]] || prep_args+=(--rotate-mtproto)
     local candidate
     for candidate in "${IP_AUTO_CANDIDATES[@]}"; do prep_args+=(--candidate "$candidate"); done
   fi
   if [[ "$phase" == change ]]; then prep_args+=(--old-host "$OLD_HOST"); fi
+  prep_args+=("${previous_port_args[@]}")
+  if [[ -n "$SUB_DOMAIN_OVERRIDE" ]]; then prep_args+=(--sub-domain "$SUB_DOMAIN_OVERRIDE"); fi
   python3 "$DB_TOOL" "${prep_args[@]}"
   python3 "$DB_TOOL" inspect --db "$BACKUP_DIR/prepared.db" >/dev/null
   if [[ "$IP_AUTO_SNI" == 1 ]]; then
@@ -514,11 +548,11 @@ print("\n".join("%s:%s:%s:%s" % (r["id"],r["sni"],r["port"],r["relay"])
     [[ "$current_routes" == "$IP_EXPECTED_ROUTES" ]] ||
       die 'Проверенные SNI изменились между предварительной и рабочей копией. Откат.'
   fi
-  if [[ "$phase" == sni ]]; then
-    # Guard against new/removed SNI while ACME was being issued.
+  if [[ "$TARGET_MODE" == domain ]]; then
+    # Guard against new/removed service names while ACME was being issued.
     local actual_cert_names
     actual_cert_names=$(python3 "$DB_TOOL" cert-names --db "$BACKUP_DIR/prepared.db" --domain "$TARGET_HOST")
-    [[ "$actual_cert_names" == "$(printf '%s\n' "${TARGET_NAMES[@]}")" ]] ||
+    [[ "$(printf '%s\n' "$actual_cert_names" | sort -u)" == "$(printf '%s\n' "${TARGET_NAMES[@]}" | sort -u)" ]] ||
       die 'SAN-набор изменился после проверки. Выполняю откат, сертификат сохранён.'
   fi
   local nginx_args=(nginx --db "$BACKUP_DIR/prepared.db" --domain "$TARGET_HOST" \
@@ -582,6 +616,13 @@ PYROUTECHECK
   done < <(python3 "$DB_TOOL" inspect --db "$LIVE_DB" | python3 -c \
     'import json,sys; d=json.load(sys.stdin); print("\n".join(str(x) for x in d.get("udp_ports", [])))')
 
+  CURRENT_STEP='Диагностика локальных подключений'
+  local diagnostic_args=(diagnose --db "$LIVE_DB" --domain "$TARGET_HOST" --cert "$TARGET_CERT")
+  [[ -z "$PUBLIC_IPV6" ]] || diagnostic_args+=(--ipv6 "$PUBLIC_IPV6")
+  [[ "$DUAL_STACK_REQUIRED" == 1 ]] || diagnostic_args+=(--no-ipv6-listener)
+  python3 "$DB_TOOL" "${diagnostic_args[@]}" || warn 'Диагностика сокетов недоступна; проверь вручную.'
+  subscription_check "$LIVE_DB" "$TARGET_HOST" || warn 'Диагностика подписок не завершилась; проверь вручную.'
+
   CURRENT_STEP='Сохранение SSL-состояния'
   {
     printf 'SSL_MODE=%q\n' "$TARGET_MODE"
@@ -600,10 +641,10 @@ PYROUTECHECK
   say "Готово! https://${TARGET_HOST}/ (сохранён прежний путь веб-панели)."
   say "Резервная копия базы: $BACKUP_DIR/live-before.db"
   if [[ "$IP_AUTO_SNI" == 1 ]]; then
-    warn 'После автоматического SNI-переноса обязательно обнови VPN-подписки, а для MTProto — ссылки Telegram. Проверка TLS цели не заменяет тест авторизованных клиентов.'
+    warn 'После автоматического SNI-переноса обязательно обнови VPN-подписки. Проверка TLS цели не заменяет тест авторизованных клиентов.'
   fi
   if [[ "$phase" == sni ]]; then
-    warn 'Обнови VPN-подписки. Для MTProto выдай клиентам новые Telegram-ссылки; прежние секреты больше не действуют.'
+    warn 'Обнови VPN-подписки.'
   else
     say 'При изменении адреса обнови подписки в клиентских приложениях.'
   fi
@@ -656,7 +697,7 @@ change_sni_menu() {
   if [[ "${SSL_MODE:-ip}" != domain ]]; then
     say 'Активные доменные SNI (IP-сертификат не покрывает их):'
     python3 "$DB_TOOL" sni-list --db "$LIVE_DB"
-    die 'Без собственного домена нельзя автоматически менять REALITY/MTProto на IP как SNI. Сначала добавь домен через 3x-ui-change-domain; хосты IP и HTTP-маршруты при этом поддерживаются.'
+    die 'Без собственного домена нельзя автоматически менять REALITY на IP как SNI. Сначала добавь домен через 3x-ui-change-domain; хосты IP и HTTP-маршруты при этом поддерживаются.'
   fi
   [[ -t 0 ]] || die 'Для смены SNI нужен интерактивный терминал.'
   local dry_run=0 item id domain
@@ -673,7 +714,7 @@ change_sni_menu() {
       *) die "Неизвестный параметр смены SNI: $1" ;;
     esac
   done
-  say 'Существующие REALITY и MTProto SNI:'
+  say 'Существующие REALITY SNI:'
   python3 "$DB_TOOL" sni-list --db "$LIVE_DB"
   if ((${#SNI_CHANGE_ARGS[@]}==0)); then
     printf '\nПример: 4=top2.%s\n' "$OLD_HOST"
@@ -711,9 +752,15 @@ case "$cmd" in
     while (($#)); do
       case "$1" in
         --auto-sni) IP_AUTO_SNI=1; shift ;;
-        --rotate-mtproto) IP_ROTATE_MTPROTO=1; shift ;;
+        --sub-domain)
+          (($# >= 2)) || die 'Нужен домен после --sub-domain'
+          SUB_DOMAIN_OVERRIDE=${2,,}; shift 2 ;;
+        --previous-http-port)
+          (($# >= 2)) || die 'Нужен порт после --previous-http-port'
+          [[ "$2" =~ ^[0-9]+$ ]] || die 'Некорректный прежний порт'
+          PREVIOUS_HTTP_PORT=$2; shift 2 ;;
         --candidate)
-          (($# >= 2)) || die 'Нужен домен после --candidate'
+          (($# >= 2)) || die 'Нужен домен после --candidate' 
           IP_AUTO_CANDIDATES+=("$2"); shift 2 ;;
         *) die "Неизвестный параметр after-import: $1" ;;
       esac
@@ -721,13 +768,8 @@ case "$cmd" in
     if [[ "$IP_AUTO_SNI" == 1 ]]; then
       [[ "${SSL_MODE:-ip}" == ip ]] || die '--auto-sni возможен только в режиме SSL по IP.'
       IP_SNI_SEED=$(python3 -c 'import secrets;print(secrets.token_hex(16))')
-      if [[ "$IP_ROTATE_MTPROTO" == 1 ]]; then
-        warn 'ВНИМАНИЕ: меняются секреты MTProto; старые Telegram-ссылки перестанут действовать.'
-        read -r -p 'Подтвердить ротацию MTProto (ROTATE): ' ack_rotate
-        [[ "$ack_rotate" == ROTATE ]] || die 'Отмена смены MTProto-секретов. Изменений нет.'
-      fi
-    elif [[ "$IP_ROTATE_MTPROTO" == 1 || ${#IP_AUTO_CANDIDATES[@]} -gt 0 ]]; then
-      die 'Для --rotate-mtproto/--candidate требуется --auto-sni.'
+    elif [[ ${#IP_AUTO_CANDIDATES[@]} -gt 0 ]]; then
+      die 'Для --candidate требуется --auto-sni.'
     fi
     apply_stack after-import "$OLD_HOST" "${SSL_MODE:-ip}" "$SSL_EMAIL"
     ;;
@@ -745,6 +787,7 @@ case "$cmd" in
 4. Проверить доступность панели
 5. Проверить и включить обязательный IPv4+IPv6 (тест)
 6. Отключить обязательный IPv4+IPv6
+7. Диагностика подписок и локальных TCP/UDP-сокетов
 0. Выход
 MENU
     read -r -p 'Выбор: ' choice
@@ -784,6 +827,12 @@ MENU
         healthcheck "$LIVE_DB" "$OLD_HOST" || die 'Панель не прошла проверку.' ;;
       5) toggle_dualstack 1 ;;
       6) toggle_dualstack 0 ;;
+      7)
+        opts=(diagnose --db "$LIVE_DB" --domain "$OLD_HOST" --cert "$SSL_CERT")
+        [[ -z "$PUBLIC_IPV6" ]] || opts+=(--ipv6 "$PUBLIC_IPV6")
+        [[ "$DUAL_STACK_REQUIRED" == 1 ]] || opts+=(--no-ipv6-listener)
+        python3 "$DB_TOOL" "${opts[@]}"
+        subscription_check "$LIVE_DB" "$OLD_HOST" ;;
       *) die 'Неизвестный пункт меню.' ;;
     esac
     ;;

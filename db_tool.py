@@ -12,7 +12,6 @@ import pathlib
 import re
 import secrets
 import ssl
-from collections import Counter
 import socket
 import subprocess
 import sqlite3
@@ -20,7 +19,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-PROJECT_VERSION = '2.9.4-test-auto-sni'
+PROJECT_VERSION = '2.9.6-test-service-checks'
 HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$', re.I)
 PATH_RE = re.compile(r'^/[a-zA-Z0-9_./~%-]*$')
 CERT_RE = re.compile(r'^/[A-Za-z0-9_.\-/]+$')
@@ -104,10 +103,11 @@ def source_address(sc):
 
     Never replace a completely unrelated third-party address by assumption.
     """
-    for key in ('subDomain', 'webDomain'):
-        val = (sc.get(key) or '').strip()
-        if val and val not in ('127.0.0.1', 'localhost'):
-            return val
+    configured = [(sc.get(key) or '').strip().lower() for key in ('webDomain','subDomain')]
+    configured = [v for v in configured if v and v not in ('127.0.0.1','localhost')]
+    if configured:
+        # If one service is a subdomain of the other, infer the common base.
+        return next((v for v in configured if all(owned_name(x,v) for x in configured)),configured[0])
     for key in ('subURI', 'subJsonURI', 'subClashURI'):
         try:
             v = urlparse(sc.get(key) or '').hostname
@@ -125,7 +125,12 @@ def row_data(c):
         raise ValueError('В таблице inbounds отсутствуют обязательные поля')
     rows = []
     for r in c.execute('SELECT * FROM inbounds ORDER BY id'):
+        # Only local, managed protocols are reconciled. Preserve all other rows.
+        if 'node_id' in fields and r['node_id'] not in (None, '', 0, '0'):
+            continue
         protocol = str(r['protocol'] or '').lower()
+        if protocol == 'mtproto':
+            continue
         raw_s = r['stream_settings'] if 'stream_settings' in fields else '{}'
         rows.append({
             'id': r['id'], 'protocol': protocol, 'port': port_int(r['port'], 'порт inbound'),
@@ -147,9 +152,6 @@ def sni_domain(val):
 
 
 def get_snis(r):
-    if r['protocol'] == 'mtproto':
-        d = sni_domain(r['config'].get('fakeTlsDomain'))
-        return [d] if d else []
     s = r['stream']
     if str(s.get('security', '')).lower() != 'reality':
         return []
@@ -169,65 +171,73 @@ def remap_owned_name(name, old, new):
     return name
 
 
-def cert_names(c, domain, old_host=None):
-    """Derive SAN names from imported enabled REALITY and MTProto inbounds.
+def migration_base(c, domain, old_host=None):
+    inferred=source_address(settings(c))
+    old=(old_host or '').lower()
+    if old and inferred and owned_name(inferred,old):
+        return old
+    if inferred and owned_name(inferred,domain):
+        return domain
+    return inferred or old or domain
 
-    Never attempt ACME challenges for third-party cover domains.
-    """
-    names = [domain]
-    for r in row_data(c):
-        if not r['enabled']:
-            continue
-        for name in get_snis(r):
-            name = remap_owned_name(name, old_host, domain)
-            if owned_name(name, domain) and name not in names:
-                names.append(name)
-    if len(names) > 100:
+
+def mapped_alias(value, old, public):
+    """Resolve only explicit names in our namespace; never guess third-party DNS."""
+    v=(value or '').strip().lower()
+    if is_ipv4_host(public):
+        return public
+    if not sni_domain(v) or is_ipv4_host(v):
+        return public if is_ipv4_host(v) or not v else None
+    if old and old!=public and owned_name(v,old): return remap_owned_name(v,old,public)
+    if owned_name(v,public): return v
+    return None
+
+
+def service_domains(sc, old, public):
+    return {k: mapped_alias(sc.get(k),old,public) or public
+            for k in ('webDomain','subDomain')}
+
+
+def uses_managed_tls(r):
+    if r['stream'].get('security')=='tls' or r['protocol'] in ('hysteria','hysteria2','tuic'):
+        return True
+    try: return http_route(r) is not None
+    except ValueError: return False
+
+
+def tls_names(r):
+    tls=r['stream'].get('tlsSettings') or {}
+    result=[tls.get('serverName')]
+    if r['protocol']=='tuic':
+        result.append((r['config'].get('server') or {}).get('sni'))
+    return [v for v in result if isinstance(v,str) and v]
+
+
+def cert_names(c, domain, old_host=None):
+    """SAN for local owned services only; third-party REALITY names excluded."""
+    if is_ipv4_host(domain): return [domain]
+    old=migration_base(c,domain,old_host)
+    names=[domain]
+    def add(v):
+        name=mapped_alias(v,old,domain)
+        if name and name not in names: names.append(name)
+    rows=[r for r in row_data(c) if r['enabled']]
+    for r in rows:
+        for name in get_snis(r): add(name)
+    for name in service_domains(settings(c),old,domain).values(): add(name)
+    tls_ids=set()
+    for r in rows:
+        if not get_snis(r) and uses_managed_tls(r):
+            tls_ids.add(r['id'])
+            for name in tls_names(r): add(name)
+    if has_table(c,'hosts') and {'inbound_id','address'}.issubset(columns(c,'hosts')):
+        for h in c.execute('SELECT * FROM hosts ORDER BY id'):
+            if h['inbound_id'] in tls_ids:
+                add(h['address'])
+                if 'sni' in h.keys(): add(h['sni'])
+    if len(names)>100:
         raise ValueError('Превышено ограничение 100 SAN-имён для одного сертификата')
     return names
-
-
-def validate_mtproto_clients(c, inbound):
-    """Reject divergent FakeTLS secrets rather than silently breaking Telegram links."""
-    domain = sni_domain(inbound['config'].get('fakeTlsDomain'))
-    if not domain:
-        return
-    clients = inbound['config'].get('clients', [])
-    if not isinstance(clients, list):
-        raise ValueError(f"MTProto ID {inbound['id']}: clients должен быть массивом")
-    for client in clients:
-        if not isinstance(client, dict):
-            continue
-        secret = client.get('secret', '')
-        if not isinstance(secret, str) or not secret.lower().startswith('ee'):
-            continue
-        try:
-            if len(secret) < 36:
-                raise ValueError('short')
-            embedded = bytes.fromhex(secret[34:]).decode('utf-8').lower()
-        except (ValueError, UnicodeError) as exc:
-            raise ValueError(f"MTProto ID {inbound['id']}: некорректный FakeTLS-секрет клиента") from exc
-        if embedded != domain:
-            raise ValueError(
-                f"MTProto ID {inbound['id']}: клиентский FakeTLS-домен {embedded} "
-                f"не совпадает с fakeTlsDomain {domain}. "
-                'Согласуй секреты и ссылки Telegram до переноса; автоматически не меняю ключи.')
-    # Some panel versions store the same secret in clients.secret.
-    if not (has_table(c,'clients') and has_table(c,'client_inbounds')):
-        return
-    if 'secret' not in columns(c,'clients'):
-        return
-    rows = c.execute('SELECT c.secret FROM clients c JOIN client_inbounds ci '
-                     'ON ci.client_id=c.id WHERE ci.inbound_id=?', (inbound['id'],)).fetchall()
-    for row in rows:
-        sec = row[0]
-        if isinstance(sec,str) and sec.lower().startswith('ee'):
-            try:
-                embedded = bytes.fromhex(sec[34:]).decode('utf-8').lower()
-            except (ValueError,UnicodeError) as exc:
-                raise ValueError(f"MTProto ID {inbound['id']}: некорректный secret в clients") from exc
-            if embedded != domain:
-                raise ValueError(f"MTProto ID {inbound['id']}: clients.secret и fakeTlsDomain различаются")
 
 
 def assert_routes_unambiguous(d):
@@ -242,7 +252,7 @@ def network(r):
 
 def http_route(r):
     """Return a web route when it can be proxied through a local TLS terminator."""
-    if r['protocol'] in UDP_ONLY or r['protocol'] == 'mtproto': return None
+    if r['protocol'] in UDP_ONLY: return None
     s = r['stream']; net = network(r); sec = s.get('security', 'none')
     if sec == 'reality': return None
     if net == 'ws':
@@ -295,8 +305,7 @@ def describe(c, public=None):
         snis = get_snis(r)
         for name in snis:
             stream_candidates.append({'sni':name, 'port':r['port'], 'id':r['id'],
-                'proxy': (r['protocol']=='mtproto' and r['config'].get('proxyProtocolListener') is True)
-                or (r['stream'].get('sockopt') or {}).get('acceptProxyProtocol') is True})
+                'proxy': (r['stream'].get('sockopt') or {}).get('acceptProxyProtocol') is True})
         try:
             route = http_route(r)
         except ValueError:
@@ -311,8 +320,23 @@ def describe(c, public=None):
     for item in stream_candidates:
         by_sni[item['sni']].append(item)
     stream=[]
+    services=service_domains(sc,migration_base(c,public),public) if public else {
+        k:sc.get(k) or '' for k in ('webDomain','subDomain')}
+    http_names=set(services.values())
+    if public: http_names.add(public.lower())
+    # SNI aliases for ordinary TLS services must not be routed into REALITY.
+    for r in rows:
+        if not r['enabled'] or get_snis(r) or not uses_managed_tls(r): continue
+        if r['protocol'] not in UDP_ONLY:
+            http_names.update(x for x in tls_names(r) if x)
+    if has_table(c,'hosts') and {'inbound_id','address'}.issubset(columns(c,'hosts')):
+        http_ids={r['id'] for r in web_routes}
+        for h in c.execute('SELECT * FROM hosts'):
+            if h['inbound_id'] in http_ids:
+                http_names.add(h['address'] or '')
+                if 'sni' in h.keys(): http_names.add(h['sni'] or '')
     for name, items in by_sni.items():
-        if (public and name==public.lower()) or len({i['id'] for i in items})>1:
+        if name in http_names or len({i['id'] for i in items})>1:
             notes.append(f"SNI {name}: конфликт маршрутов; не добавлен в Nginx")
         else: stream.append(items[0])
     # Colliding HTTP path names may not be safely routed; skip those paths.
@@ -321,7 +345,12 @@ def describe(c, public=None):
     unique=[]
     for route in web_routes:
         p=route['path']; conflicts=[r for r in web_routes if r['path']==p]
-        if len(conflicts)>1 or any(p==x or p.startswith(x.rstrip('/')+'/') or x.startswith(p.rstrip('/')+'/') for x in reserved):
+        # Nginx prefix locations must not consume another inbound or the panel.
+        def overlaps(a,b):
+            return a==b or a.startswith(b.rstrip('/')+'/') or b.startswith(a.rstrip('/')+'/')
+        nested=any(r is not route and overlaps(p,r['path']) and
+                   (route['kind']!='ws' or r['kind']!='ws') for r in web_routes)
+        if len(conflicts)>1 or nested or any(overlaps(p,x) for x in reserved):
             notes.append(f"HTTP-маршрут {p}: пересечение путей; сохранён без правила Nginx")
             continue
         unique.append(route)
@@ -339,6 +368,10 @@ def describe(c, public=None):
         else: route['relay']=None
     return {
        'web_port':web_port, 'web_path':web_path,
+       'web_domain':services['webDomain'],'sub_domain':services['subDomain'],
+       'listeners':[{'id':r['id'],'port':r['port'],'protocol':r['protocol'],
+                     'transport':'udp' if r['protocol'] in UDP_ONLY else 'tcp',
+                     'listen':r['listen']} for r in rows if r['enabled']],
        'sub_port':sub_port,'sub_paths':sub_paths,'http_port':http_port,
        'clients':c.execute('SELECT count(*) FROM clients').fetchone()[0] if has_table(c,'clients') else 0,
        'udp_ports': sorted({r['port'] for r in rows if r['enabled'] and r['protocol'] in UDP_ONLY and r['listen'] not in ('127.0.0.1','::1')}),
@@ -364,30 +397,33 @@ def update_hosts(c, old, public, routes):
     if not {'id','inbound_id','address','port'}.issubset(cols): return
     proxy_ids={x['id'] for x in routes['sni_routes']} | {x['id'] for x in routes['http_routes']}
     snis={x['id']:x['sni'] for x in routes['sni_routes']}
-    kinds={r['id']:r['protocol'] for r in row_data(c)}
+    local_rows={r['id']:r for r in row_data(c)}
+    kinds={i:r['protocol'] for i,r in local_rows.items()}
     route_tls={x['id'] for x in routes['http_routes']}
     for r in c.execute('SELECT * FROM hosts').fetchall():
         addr=(r['address'] or '').strip().lower()
         inbound_id=r['inbound_id']
+        if inbound_id not in kinds:
+            continue
         sni=snis.get(inbound_id)
         managed=(addr in ((old or '').lower(),'',public.lower()) or
                  (old and owned_name(addr,old.lower())) or
                  owned_name(addr,public.lower()))
         # Never rewrite a host manually pointing at an unrelated destination.
         if not managed: continue
-        target_address = sni if sni and owned_name(sni,public.lower()) else public
+        alias=mapped_alias(addr,old,public)
+        target_address = (sni if owned_name(sni,public.lower()) else public) if sni else (alias or public)
         updates={'address':target_address}
-        if is_ipv4_host(public) and not sni and 'sni' in cols and original_host_matches(r['sni'],old):
-            updates['sni']=''
+        if not sni and 'sni' in cols and uses_managed_tls(local_rows[inbound_id]):
+            old_sni=(r['sni'] or '').strip().lower()
+            if old_sni and (is_ipv4_host(old_sni) or original_host_matches(old_sni,old) or owned_name(old_sni,public.lower())):
+                updates['sni']='' if is_ipv4_host(public) else (mapped_alias(old_sni,old,public) or public)
         if inbound_id in proxy_ids:
             updates['port']=443
             if inbound_id in route_tls and 'security' in cols:
                 updates['security']='tls'
             if sni and 'sni' in cols:
-                # MTProto takes its FakeTLS name from each client's secret;
-                # preserve a blank host SNI, but correct an existing override.
-                if kinds.get(inbound_id)!='mtproto' or r['sni']:
-                    updates['sni']=sni
+                updates['sni']=sni
         # Idempotency: don't touch updated_at or rewrite rows when values already match.
         updates={k:v for k,v in updates.items() if k in cols and r[k]!=v}
         if not updates:
@@ -402,7 +438,7 @@ def update_hosts(c, old, public, routes):
         values={'inbound_id':inbound_id,'address':target_address,'port':443}
         if 'remark' in cols: values['remark']='HTTPS 443'
         if 'group_id' in cols: values['group_id']=secrets.token_hex(8)
-        if 'sni' in cols and sni and kinds.get(inbound_id)!='mtproto': values['sni']=sni
+        if 'sni' in cols and sni: values['sni']=sni
         if 'security' in cols: values['security']='tls' if inbound_id in route_tls else 'same'
         if 'created_at' in cols: values['created_at']=int(time.time()*1000)
         if 'updated_at' in cols: values['updated_at']=int(time.time()*1000)
@@ -436,13 +472,11 @@ def incompatible_ip_sni(c, new_public, source_host):
             continue
         reality=r['stream'].get('realitySettings') or {}
         target=str(reality.get('target') or reality.get('dest') or '').lower()
-        front=r['config'].get('domainFronting') or {}
         local_target=target.startswith(('127.0.0.1:', '[::1]:', 'localhost:'))
         self_target=target in (f'{new_public}:443', f'{source_host}:443') if source_host else target == f'{new_public}:443'
-        local_front=isinstance(front,dict) and str(front.get('ip','')).lower() in ('127.0.0.1','::1','localhost')
         old_owned=bool(source_host and not is_ipv4_host(source_host) and
                        any(owned_name(sni,source_host.lower()) for sni in snis))
-        if old_owned or local_target or self_target or local_front:
+        if old_owned or local_target or self_target:
             issues.append((r['id'],r['protocol'],', '.join(snis)))
     return issues
 
@@ -460,7 +494,7 @@ DEFAULT_COVER_CANDIDATES = (
 def verify_cover_tls(host, own_public, *, require_h2=False, timeout=4):
     """Verify DNS is not our VPS, certificate hostname, TLS 1.3 and ALPN.
 
-    This is only a network precheck, NOT proof of REALITY/MTProto client
+    This is only a network precheck, NOT proof of REALITY client
     compatibility. Native client tests remain mandatory after deployment.
     """
     host = sni_domain(host)
@@ -498,12 +532,11 @@ def verify_cover_tls(host, own_public, *, require_h2=False, timeout=4):
 
 
 def replace_ip_only_snis(c, public, source_host, *, candidates=None,
-                         rotate_mtproto=False, cover_probe=None, shuffle=True, seed=None):
+                         cover_probe=None, shuffle=True, seed=None):
     """On a domainless VPS replace only incompatible, still-enabled SNI.
 
     All work happens in a staged SQLite transaction. Existing external covers
-    and unrelated inbounds are left intact; MTProto rotation requires explicit
-    opt-in and synchronized global+per-inbound secrets.
+    and unrelated inbounds are left intact.
     """
     issues = incompatible_ip_sni(c, public, source_host)
     if not issues:
@@ -511,11 +544,8 @@ def replace_ip_only_snis(c, public, source_host, *, candidates=None,
     rows = {r['id']: r for r in row_data(c)}
     targeted = {r[0] for r in issues}
     for id_, proto, _ in issues:
-        if proto != 'mtproto' and rows[id_]['stream'].get('security') != 'reality':
+        if rows[id_]['stream'].get('security') != 'reality':
             raise ValueError(f'ID {id_}: нельзя автоматически подобрать SNI для {proto}')
-    if any(proto == 'mtproto' for _, proto, _ in issues) and not rotate_mtproto:
-        raise ValueError('MTProto требует изменения секретов всех клиентов. '
-                         'Добавь --rotate-mtproto и обнови ссылки Telegram после переноса.')
     if not has_table(c, 'hosts') or not {'id','inbound_id','address','port','sni'}.issubset(columns(c,'hosts')):
         raise ValueError('Невозможно безопасно обновить адреса и SNI: структура hosts не поддерживается')
     offered = list(candidates if candidates is not None else DEFAULT_COVER_CANDIDATES)
@@ -564,72 +594,29 @@ def replace_ip_only_snis(c, public, source_host, *, candidates=None,
                 raise ValueError(f'Host {h["id"]}: сторонний адрес/SNI; не заменяю автоматически')
             if int(h['port']) != 443:
                 raise ValueError(f'Host {h["id"]}: ожидается внешний порт 443')
-            # MTProto gets the fake domain from its secret; preserve blank host SNI.
-            next_sni = new_sni if proto != 'mtproto' or host_sni else h['sni']
             c.execute('UPDATE hosts SET address=?, sni=? WHERE id=?',
-                      (public, next_sni, h['id']))
-        if proto == 'mtproto':
-            validate_mtproto_clients(c, r)
-            conf = r['config']
-            clients = conf.get('clients', [])
-            replacements = {}
-            for client in clients:
-                secret = client.get('secret') if isinstance(client, dict) else None
-                if not isinstance(secret, str) or not secret.lower().startswith('ee') or len(secret) < 36:
-                    raise ValueError(f'ID {id_}: неизвестный MTProto secret; отменено')
-                try:
-                    bytes.fromhex(secret[2:34])
-                    domain_in_secret = bytes.fromhex(secret[34:]).decode('utf-8').lower()
-                except (ValueError, UnicodeError) as exc:
-                    raise ValueError(f'ID {id_}: повреждённый MTProto secret') from exc
-                if domain_in_secret not in old_names:
-                    raise ValueError(f'ID {id_}: FakeTLS-секрет не совпадает с текущим SNI')
-                replacements[secret] = secret[:34] + new_sni.encode().hex()
-            if len(replacements) != len(clients):
-                raise ValueError(f'ID {id_}: неоднозначные/дублированные секреты')
-            if has_table(c, 'clients') and has_table(c, 'client_inbounds'):
-                if 'secret' not in columns(c, 'clients'):
-                    raise ValueError('В clients отсутствует колонка secret')
-                linked = c.execute('SELECT c.id,c.secret FROM clients c JOIN client_inbounds ci '
-                                   'ON ci.client_id=c.id WHERE ci.inbound_id=?',(id_,)).fetchall()
-                if Counter(x['secret'] for x in linked) != Counter(replacements.keys()):
-                    raise ValueError('MTProto: JSON-секреты и clients.secret не совпадают')
-                for client in linked:
-                    updated = c.execute('UPDATE clients SET secret=? WHERE id=? AND secret=?',
-                                        (replacements[client['secret']], client['id'], client['secret']))
-                    if updated.rowcount != 1:
-                        raise ValueError('MTProto: не удалось обновить связанный secret')
-            for client in clients:
-                client['secret'] = replacements[client['secret']]
-            conf['fakeTlsDomain'] = new_sni
-            # Let mtg reach the external cover domain via DNS rather than
-            # forwarding back to our own server or stale local HTTPS port.
-            conf['domainFronting'] = {}
-            c.execute('UPDATE inbounds SET settings=? WHERE id=?',
-                      (json.dumps(conf, ensure_ascii=False, separators=(',',':')), id_))
-            print(f'ID {id_} MTProto: cover={new_sni}; изменено секретов={len(clients)}; выдайте новые ссылки')
-        else:
-            stream = r['stream']
-            reality = stream.get('realitySettings')
-            if not isinstance(reality, dict) or not any(k in reality for k in ('target','dest')):
-                raise ValueError(f'ID {id_}: нет REALITY target/dest')
-            reality['serverNames'] = [new_sni]
-            for field in ('target','dest'):
-                if field in reality:
-                    reality[field] = new_sni + ':443'
-            hint = reality.get('settings')
-            if isinstance(hint, dict) and 'serverName' in hint:
-                hint['serverName'] = new_sni
-            c.execute('UPDATE inbounds SET stream_settings=? WHERE id=?',
-                      (json.dumps(stream, ensure_ascii=False, separators=(',',':')), id_))
-            print(f'ID {id_} REALITY: cover={new_sni}; target={new_sni}:443')
+                      (public, new_sni, h['id']))
+        stream = r['stream']
+        reality = stream.get('realitySettings')
+        if not isinstance(reality, dict) or not any(k in reality for k in ('target','dest')):
+            raise ValueError(f'ID {id_}: нет REALITY target/dest')
+        reality['serverNames'] = [new_sni]
+        for field in ('target','dest'):
+            if field in reality:
+                reality[field] = new_sni + ':443'
+        hint = reality.get('settings')
+        if isinstance(hint, dict) and 'serverName' in hint:
+            hint['serverName'] = new_sni
+        c.execute('UPDATE inbounds SET stream_settings=? WHERE id=?',
+                  (json.dumps(stream, ensure_ascii=False, separators=(',',':')), id_))
+        print(f'ID {id_} REALITY: cover={new_sni}; target={new_sni}:443')
     assert_routes_unambiguous(describe(c, public))
     return [(id_, selected[id_]) for id_,_,_ in issues]
 
 
 def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
-            disable_domain_sni=False, auto_sni=False, rotate_mtproto=False,
-            candidates=None, cover_probe=None, sni_seed=None):
+            disable_domain_sni=False, auto_sni=False,
+            candidates=None, cover_probe=None, sni_seed=None, previous_http_port=None, sub_domain=None):
     src = pathlib.Path(source).resolve(); dst=pathlib.Path(out).resolve()
     if src==dst or dst.exists(): raise ValueError('Нельзя перезаписать исходную или существующую базу')
     with conn_open(src) as c, sqlite3.connect(dst) as backup:
@@ -638,17 +625,26 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
         with conn_open(dst, readonly=False) as c:
             with c:
                 sc=settings(c)
-                original_host=old_host or source_address(sc)
+                original_host=migration_base(c,domain,old_host)
+                services=service_domains(sc,original_host,domain)
+                if sub_domain:
+                    candidate=public_host(sub_domain)
+                    if is_ipv4_host(domain) or not owned_name(candidate,domain) or is_ipv4_host(candidate):
+                        raise ValueError('--sub-domain требует собственный домен/поддомен текущего сервера')
+                    services['subDomain']=candidate
+                known_ports={10446}
+                for value in (previous_http_port,sc.get('setupManagedHttpsPort')):
+                    if value: known_ports.add(port_int(value,'прежний HTTPS-порт nginx'))
                 for key_name,value in {
                     'webListen':'127.0.0.1', 'subListen':'127.0.0.1',
                     'webCertFile':cert,'webKeyFile':key,
                     'subCertFile':cert,'subKeyFile':key,
-                    'webDomain':domain,'subDomain':domain,
+                    **services,
                 }.items():
                     set_setting(c,key_name,value)
                 for field,path_field in [('subURI','subPath'),('subJsonURI','subJsonPath'),('subClashURI','subClashPath')]:
                     if sc.get(path_field):
-                        set_setting(c,field,f'https://{domain}{check_path(sc[path_field],path_field)}')
+                        set_setting(c,field,f'https://{services["subDomain"]}{check_path(sc[path_field],path_field)}')
                 fields=columns(c,'inbounds')
                 original_rows = row_data(c)
                 if auto_sni:
@@ -657,7 +653,7 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
                     if disable_domain_sni:
                         raise ValueError('--auto-sni и --disable-domain-sni несовместимы')
                     replace_ip_only_snis(c,domain,original_host,
-                                        candidates=candidates,rotate_mtproto=rotate_mtproto,
+                                        candidates=candidates,
                                         cover_probe=cover_probe,seed=sni_seed)
                     original_rows = row_data(c)
                 incompatible=incompatible_ip_sni(c, domain, original_host)
@@ -675,12 +671,10 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
                     for i,_,_ in incompatible:
                         c.execute('UPDATE inbounds SET enable=0 WHERE id=?',(i,))
                     original_rows=row_data(c)
-                for r in original_rows:
-                    if r['enabled'] and r['protocol']=='mtproto':
-                        validate_mtproto_clients(c, r)
                 # The local TLS target is generated based on real port occupancy.
                 # Never turn external REALITY cover domains into local targets.
                 local_tls_port = describe(c, domain)['http_port']
+                set_setting(c,'setupManagedHttpsPort',local_tls_port)
                 for r in original_rows:
                     s=r['stream']; d=r['config']; changed_s=False;changed_d=False
                     tls=s.get('tlsSettings')
@@ -690,16 +684,25 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
                                 certificate['certificateFile']=cert
                                 certificate['keyFile']=key
                                 changed_s=True
-                        if tls.get('serverName') == original_host:
-                            tls['serverName']='' if is_ipv4_host(domain) else domain
-                            changed_s=True
+                        name=tls.get('serverName')
+                        if name and (is_ipv4_host(name) or original_host_matches(name,original_host) or owned_name(name,domain)):
+                            new_name='' if is_ipv4_host(domain) else mapped_alias(name,original_host,domain)
+                            if new_name is not None and new_name!=name:
+                                tls['serverName']=new_name; changed_s=True
+                        elif name and r['enabled'] and uses_managed_tls(r) and not get_snis(r):
+                            raise ValueError(f'ID {r["id"]}: TLS serverName вне управляемого домена; проверь сертификат/SNI вручную')
                     # TUIC versions use server certificates inside settings.
                     srv=d.get('server')
                     if r['protocol']=='tuic' and isinstance(srv,dict):
                         if 'certificate' in srv: srv['certificate']=cert;changed_d=True
                         if 'private_key' in srv: srv['private_key']=key;changed_d=True
-                        if original_host and srv.get('sni')==original_host and not is_ipv4_host(domain):
-                            srv['sni']=domain;changed_d=True
+                        name=srv.get('sni')
+                        if name and (is_ipv4_host(name) or original_host_matches(name,original_host) or owned_name(name,domain)):
+                            new_name='' if is_ipv4_host(domain) else mapped_alias(name,original_host,domain)
+                            if new_name is not None and new_name!=name:
+                                srv['sni']=new_name; changed_d=True
+                        elif name and r['enabled']:
+                            raise ValueError(f'ID {r["id"]}: TUIC SNI вне управляемого домена; проверь вручную')
                     # Preserve REALITY private keys and shortIds. When a target
                     # points back to our own public :443, route to local HTTPS
                     # instead of creating a loop through nginx stream.
@@ -717,24 +720,15 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
                             current=reality.get(target_field)
                             if not isinstance(current,str): continue
                             # New server might allocate a different nginx TLS port.
-                            if current=='127.0.0.1:10446' and local_tls_port!=10446:
+                            match=re.fullmatch(r'(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)',current)
+                            own_reality=any(owned_name(n,domain) for n in get_snis(r))
+                            if match and own_reality and int(match.group(1)) in known_ports:
+                                dest=f'127.0.0.1:{local_tls_port}'
+                                if current!=dest: reality[target_field]=dest; changed_s=True
+                            elif match and own_reality and int(match.group(1))!=local_tls_port and r['enabled']:
+                                raise ValueError(f'ID {r["id"]}: неизвестный прежний локальный TLS-порт; укажи --previous-http-port для старой копии или проверь target вручную')
+                            elif current.endswith(':443') and (owned_name(current[:-4].lower(),domain) or original_host_matches(current[:-4],original_host)) and not is_ipv4_host(domain):
                                 reality[target_field]=f'127.0.0.1:{local_tls_port}';changed_s=True
-                            elif current.endswith(':443') and owned_name(current[:-4].lower(),domain):
-                                reality[target_field]=f'127.0.0.1:{local_tls_port}';changed_s=True
-                    # Do not rotate MTProto client secrets when migrating domains.
-                    # Reject such a migration unless the secrets were updated first.
-                    if r['enabled'] and r['protocol']=='mtproto':
-                        fake=sni_domain(d.get('fakeTlsDomain'))
-                        if fake and original_host and original_host!=domain and owned_name(fake,original_host):
-                            raise ValueError('MTProto FakeTLS использует старый домен; сначала согласуй новые секреты всех клиентов.')
-                        if fake and owned_name(fake,domain):
-                            front=d.get('domainFronting')
-                            if not front:
-                                d['domainFronting']={'ip':'127.0.0.1', 'port':local_tls_port,
-                                                    'proxyProtocol':False}
-                                changed_d=True
-                            elif isinstance(front,dict) and front.get('ip')=='127.0.0.1' and front.get('port')==10446 and local_tls_port!=10446:
-                                front['port']=local_tls_port;changed_d=True
                     for entry in s.get('externalProxy',[]) or []:
                         if isinstance(entry,dict) and original_host and entry.get('dest')==original_host:
                             entry['dest']=domain;changed_s=True
@@ -760,7 +754,7 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
 def sni_inventory(c):
     """List editable inbounds without disclosing secrets or profile URLs."""
     for r in row_data(c):
-        if r['protocol'] != 'mtproto' and r['stream'].get('security') != 'reality':
+        if r['stream'].get('security') != 'reality':
             continue
         print(f"ID {r['id']} | {r['protocol']} / {network(r) or '-'} | "
               f"SNI: {', '.join(get_snis(r)) or '-'} | "
@@ -770,10 +764,9 @@ def sni_inventory(c):
 def change_snis(source, out, public, mappings):
     """Stage one/multiple SNI changes. NEVER edit source or live SQLite.
 
-    Update REALITY settings + every corresponding host, and MTProto FakeTLS
-    in the inbound JSON plus global clients.secret (if present). Preserve
-    UUIDs, REALITY private keys, individual 16-byte MTProto secret prefixes,
-    traffic counters, IDs and all other inbounds. Fail closed on ambiguity.
+    Update local REALITY settings and corresponding hosts. Preserve UUIDs,
+    REALITY private keys, traffic counters, IDs and all other inbounds.
+    Fail closed on ambiguity.
     """
     src = pathlib.Path(source).resolve()
     dst = pathlib.Path(out).resolve()
@@ -813,50 +806,7 @@ def change_snis(source, out, public, mappings):
                     if len(old_names) != 1:
                         raise ValueError(f'Inbound ID {inbound_id}: ожидается один исходный SNI')
                     old_sni = old_names[0]
-                    if r['protocol'] == 'mtproto':
-                        conf = r['config']
-                        clients = conf.get('clients', [])
-                        if not isinstance(clients, list):
-                            raise ValueError('Неверный MTProto clients JSON')
-                        replacements = {}
-                        for client in clients:
-                            if not isinstance(client, dict):
-                                raise ValueError('Неверная запись MTProto клиента')
-                            secret = client.get('secret')
-                            if not isinstance(secret, str) or len(secret)<36 or secret[:2].lower()!='ee':
-                                raise ValueError('MTProto содержит нераспознанный формат секрета; отменено')
-                            try:
-                                bytes.fromhex(secret[2:34])
-                                previous = bytes.fromhex(secret[34:]).decode('utf-8')
-                            except (ValueError, UnicodeError) as exc:
-                                raise ValueError('MTProto содержит повреждённый FakeTLS-секрет') from exc
-                            if not sni_domain(previous):
-                                raise ValueError('MTProto: домен внутри секрета некорректен')
-                            new_secret = secret[:34] + new_sni.encode('utf-8').hex()
-                            replacements[secret] = new_secret
-                            client['secret'] = new_secret
-                        if len(replacements) != len(clients):
-                            raise ValueError('MTProto: одинаковые секреты у нескольких клиентов')
-                        if has_table(c,'clients') and has_table(c,'client_inbounds'):
-                            if 'secret' not in columns(c,'clients'):
-                                raise ValueError('В таблице clients отсутствует колонка secret')
-                            linked=c.execute('SELECT c.id,c.secret FROM clients c '
-                                             'JOIN client_inbounds ci ON ci.client_id=c.id '
-                                             'WHERE ci.inbound_id=?',(inbound_id,)).fetchall()
-                            from collections import Counter
-                            if Counter(x['secret'] for x in linked)!=Counter(replacements.keys()):
-                                raise ValueError('MTProto: секреты в clients и inbound.settings не совпадают')
-                            for client in linked:
-                                cur = c.execute('UPDATE clients SET secret=? WHERE id=? AND secret=?',
-                                                (replacements[client['secret']],client['id'],client['secret']))
-                                if cur.rowcount != 1:
-                                    raise ValueError('MTProto: конфликт при изменении клиентского секрета')
-                        conf['fakeTlsDomain'] = new_sni
-                        conf['domainFronting'] = {'ip':'127.0.0.1','port':local_port,'proxyProtocol':False}
-                        c.execute('UPDATE inbounds SET settings=? WHERE id=?',
-                                  (json.dumps(conf,ensure_ascii=False,separators=(',',':')),inbound_id))
-                        print(f'ID {inbound_id} MTProto: SNI -> {new_sni}; обновлено клиентских секретов: {len(clients)}')
-                    elif r['stream'].get('security') == 'reality':
+                    if r['stream'].get('security') == 'reality':
                         s = r['stream']
                         reality=s.get('realitySettings')
                         if not isinstance(reality,dict) or not any(k in reality for k in ('target','dest')):
@@ -872,7 +822,7 @@ def change_snis(source, out, public, mappings):
                                   (json.dumps(s,ensure_ascii=False,separators=(',',':')),inbound_id))
                         print(f'ID {inbound_id} REALITY: SNI -> {new_sni}; target -> loopback:{local_port}')
                     else:
-                        raise ValueError(f'Inbound ID {inbound_id}: поддерживаются только REALITY/MTProto')
+                        raise ValueError(f'Inbound ID {inbound_id}: поддерживается только REALITY')
                     hosts=c.execute('SELECT * FROM hosts WHERE inbound_id=?',(inbound_id,)).fetchall()
                     if not hosts:
                         raise ValueError(f'Inbound ID {inbound_id}: нет связанных хостов; отменено')
@@ -885,13 +835,8 @@ def change_snis(source, out, public, mappings):
                             raise ValueError(f'Host ID {h["id"]}: сторонний SNI; не перезаписываю')
                         if h['port'] != 443:
                             raise ValueError(f'Host ID {h["id"]}: внешний порт не 443; не перезаписываю')
-                        # MTProto gets SNI from the secret, so preserve blank host SNI.
-                        new_host_sni = new_sni if r['protocol']!='mtproto' or old_host_sni else h['sni']
                         c.execute('UPDATE hosts SET address=?,sni=? WHERE id=?',
-                                  (new_sni,new_host_sni,h['id']))
-                for r in row_data(c):
-                    if r['enabled'] and r['protocol']=='mtproto':
-                        validate_mtproto_clients(c,r)
+                                  (new_sni,new_sni,h['id']))
                 assert_routes_unambiguous(describe(c,public))
             if c.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
                 raise ValueError('Ошибка проверки целостности изменённой копии')
@@ -922,7 +867,7 @@ def nginx(c, domain, cert, key, http_out, stream_out, ipv6_enabled=True):
 map $http_upgrade $connection_upgrade {{ default upgrade; '' close; }}
 server {{
     listen 127.0.0.1:{d['http_port']} ssl http2;
-    server_name {domain};
+    server_name {' '.join(cert_names(c,domain))};
     ssl_certificate {cert};
     ssl_certificate_key {key};
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -937,7 +882,9 @@ server {{
             root+=f'''    location ^~ {p}/ {{
         grpc_pass {scheme}://127.0.0.1:{dest};
         grpc_set_header Host $host;
+        grpc_connect_timeout 10s;
         grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
     }}
 '''
         else:
@@ -951,6 +898,9 @@ server {{
 '''
             if kind=='ws':
                 root+='        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $connection_upgrade;\n'
+                root+='        proxy_read_timeout 1h;\n        proxy_send_timeout 1h;\n'
+            if kind=='xhttp':
+                root+='        proxy_read_timeout 1h;\n        proxy_send_timeout 1h;\n        proxy_buffering off;\n        proxy_request_buffering off;\n'
             if tls: root+='        proxy_ssl_verify off; # loopback upstream only\n'
             root+='    }\n'
     root+=f'''    location ^~ {d['web_path']} {{
@@ -981,6 +931,55 @@ server {{
     pathlib.Path(http_out).write_text(root,encoding='utf-8')
     pathlib.Path(stream_out).write_text('\n'.join(stream_map)+'\n',encoding='utf-8')
     return d
+
+
+def listener_diagnostics(c, public, dual_stack=False, cert=None, ipv6=None):
+    """Read-only local socket observations, never a VPN authentication test."""
+    d=describe(c,public)
+    observed={}
+    for proto,flag in (('tcp','-ltn'),('udp','-lun')):
+        for family in (4,6):
+            try:
+                result=subprocess.run(['ss','-H',flag,f'-{family}'],capture_output=True,text=True,timeout=4,check=True)
+                endpoints={}
+                for line in result.stdout.splitlines():
+                    parts=line.split()
+                    if len(parts)<5: continue
+                    addr,sep,port=parts[3].rpartition(':')
+                    if sep and port.isdecimal(): endpoints.setdefault(int(port),[]).append(addr)
+                observed[proto,family]=endpoints
+            except (OSError,subprocess.SubprocessError):
+                observed[proto,family]=None
+    def state(proto,port,family):
+        endpoints=observed[proto,family]
+        if endpoints is None: return 'UNKNOWN'
+        if port not in endpoints: return 'NO LISTENER'
+        return 'LISTEN '+','.join(sorted(set(endpoints[port])))
+    targets=[('HTTPS frontend','tcp',443),('HTTPS nginx loopback','tcp',d['http_port']),('Panel','tcp',d['web_port'])]
+    if d['sub_port']: targets.append(('Subscriptions','tcp',d['sub_port']))
+    targets.extend((f'Inbound {r["id"]} {r["protocol"]}',r['transport'],r['port']) for r in d['listeners'])
+    for label,proto,port in targets:
+        print(f'{label} {proto.upper()}:{port} | IPv4 {state(proto,port,4)} | IPv6 {state(proto,port,6)}')
+    for r in row_data(c):
+        if r['enabled'] and r['protocol'] in ('hysteria','hysteria2','tuic'):
+            print(f'Inbound {r["id"]}: TLS SNI {", ".join(tls_names(r)) or "не задан явно"}')
+    if cert:
+        names=cert_names(c,public)
+        if is_ipv4_host(public) and dual_stack and ipv6:
+            names.append(str(ipaddress.IPv6Address(ipv6)))
+        def check_cert(args,match=False):
+            try:
+                x=subprocess.run(['openssl','x509','-in',cert,'-noout',*args],capture_output=True,text=True,timeout=5)
+                return x.returncode==0 and (not match or 'does match' in x.stdout)
+            except (OSError,subprocess.SubprocessError): return False
+        print('Срок сертификата:', 'OK' if check_cert(['-checkend','0']) else 'FAIL/UNKNOWN')
+        for name in names:
+            try: ipaddress.ip_address(name); flag='-checkip'
+            except ValueError: flag='-checkhost'
+            print(f'Сертификат {name}:', 'MATCH' if check_cert([flag,name],True) else 'FAIL/UNKNOWN')
+        print('Проверен локальный файл сертификата, не QUIC/TLS-рукопожатие клиента.')
+    print('Проверены локальные сокеты; IPv6 wildcard может принимать IPv4. Открытый порт не доказывает доступность извне или VPN-аутентификацию.')
+    print('IPv6 внешнего HTTPS:', 'ожидается' if dual_stack else 'не требуется')
 
 
 def check_dualstack(domain, ipv4=None, *, egress=True):
@@ -1104,7 +1103,7 @@ def check_ip_stack(ipv4, ipv6=None, *, egress=True):
 
 def main():
     ap=argparse.ArgumentParser(description='Data-driven 3x-ui database preparer / Nginx generator')
-    ap.add_argument('mode',choices=['inspect','prepare','nginx','dualstack','ip-check','dns-ipv4','cert-names','sni-list','change-sni'])
+    ap.add_argument('mode',choices=['inspect','prepare','nginx','dualstack','ip-check','dns-ipv4','cert-names','sni-list','change-sni','diagnose'])
     ap.add_argument('--db')
     ap.add_argument('--ipv4')
     ap.add_argument('--ipv6')
@@ -1114,9 +1113,10 @@ def main():
     ap.add_argument('--disable-tuic',action='store_true')
     ap.add_argument('--disable-domain-sni',action='store_true')
     ap.add_argument('--auto-sni',action='store_true')
-    ap.add_argument('--rotate-mtproto',action='store_true')
     ap.add_argument('--candidate',action='append',dest='cover_candidates',default=[])
     ap.add_argument('--sni-seed')
+    ap.add_argument('--previous-http-port',type=int)
+    ap.add_argument('--sub-domain')
     ap.add_argument('--set', action='append', dest='sni_changes', default=[])
     ap.add_argument('--http-out');ap.add_argument('--stream-out')
     ap.add_argument('--no-ipv6-listener', action='store_true')
@@ -1136,6 +1136,10 @@ def main():
     if not args.db: ap.error('Нужен --db')
     c=conn_open(args.db)
     try:
+        if args.mode=='diagnose':
+            if not args.domain: ap.error('Нужен --domain')
+            listener_diagnostics(c,public_host(args.domain),dual_stack=not args.no_ipv6_listener,cert=args.cert,ipv6=args.ipv6)
+            return
         if args.mode=='sni-list':
             sni_inventory(c)
             return
@@ -1162,13 +1166,11 @@ def main():
         ap.error('Сертификат и ключ должны иметь абсолютные безопасные пути')
     if args.mode=='prepare':
         if not args.out:ap.error('Нужен --out')
-        if args.rotate_mtproto and not args.auto_sni:
-            ap.error('--rotate-mtproto требует --auto-sni')
         if args.cover_candidates and not args.auto_sni:
             ap.error('--candidate требует --auto-sni')
         prepare(args.db,args.out,host,args.cert,args.key,args.old_host,args.disable_tuic,
-                args.disable_domain_sni,args.auto_sni,args.rotate_mtproto,
-                args.cover_candidates or None,sni_seed=args.sni_seed)
+                args.disable_domain_sni,args.auto_sni,
+                args.cover_candidates or None,sni_seed=args.sni_seed,previous_http_port=args.previous_http_port,sub_domain=args.sub_domain)
         print('Копия базы подготовлена; оригинал не изменён.')
         if args.disable_tuic: print('TUIC временно выключен в копии; записи клиентов сохранены.')
         if args.disable_domain_sni: print('Несовместимые доменные SNI-inbound отключены в копии; данные и секреты сохранены.')

@@ -96,21 +96,13 @@ with tempfile.TemporaryDirectory() as td:
     with sqlite3.connect(source) as c:
         c.execute('UPDATE settings SET value=? WHERE key IN ("webDomain","subDomain")', (OLD,))
         c.execute('UPDATE hosts SET address=?', (OLD,))
-        # New domain-bound inbounds with REALITY local TLS and MTProto local front
+        # New domain-bound inbounds with REALITY local TLS
         for inbound, name in [(2, 'top1.' + OLD), (4, 'top2.' + OLD)]:
             raw = c.execute('SELECT stream_settings FROM inbounds WHERE id=?', (inbound,)).fetchone()[0]
             conf = json.loads(raw)
             conf['realitySettings']['serverNames'] = [name]
             conf['realitySettings']['target'] = '127.0.0.1:10446'
             c.execute('UPDATE inbounds SET stream_settings=? WHERE id=?',(json.dumps(conf), inbound))
-        secret='ee' + '9f'*16 + ('top3.' + OLD).encode().hex()
-        settings={'clients':[{'secret':secret}],'fakeTlsDomain':'top3.'+OLD,
-                  'domainFronting':{'ip':'127.0.0.1','port':10446,'proxyProtocol':False},
-                  'proxyProtocolListener':True}
-        c.execute('UPDATE inbounds SET settings=? WHERE id=9',(json.dumps(settings),))
-        c.executescript('CREATE TABLE client_inbounds (client_id INTEGER, inbound_id INTEGER); ALTER TABLE clients ADD COLUMN secret TEXT;')
-        c.execute('UPDATE clients SET secret=? WHERE id=1',(secret,))
-        c.execute('INSERT INTO client_inbounds VALUES (1,9)')
         c.commit()
 
     original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -124,9 +116,9 @@ with tempfile.TemporaryDirectory() as td:
     reduced=p/'disabled.db'
     run('prepare','--db',source,'--out',reduced,*params,'--disable-domain-sni')
     with sqlite3.connect(source) as old, sqlite3.connect(reduced) as c:
-        assert set(c.execute('SELECT id FROM inbounds WHERE enable=0').fetchall()) >= {(2,), (4,), (9,)}
-        assert c.execute('SELECT secret FROM clients WHERE id=1').fetchone() == old.execute('SELECT secret FROM clients WHERE id=1').fetchone()
-        for inbound in (2,4,9):
+        assert set(c.execute('SELECT id FROM inbounds WHERE enable=0').fetchall()) >= {(2,), (4,)}
+        assert c.execute('SELECT * FROM clients').fetchall() == old.execute('SELECT * FROM clients').fetchall()
+        for inbound in (2,4):
             assert c.execute('SELECT settings FROM inbounds WHERE id=?',(inbound,)).fetchone() == old.execute('SELECT settings FROM inbounds WHERE id=?',(inbound,)).fetchone()
         assert c.execute('SELECT value FROM settings WHERE key="webDomain"').fetchone()[0] == IP4
         assert c.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
@@ -159,7 +151,6 @@ with tempfile.TemporaryDirectory() as td:
             conf=json.loads(row[0]);conf['realitySettings']['serverNames']=['www.example.net']
             conf['realitySettings']['target']='www.example.net:443'
             c.execute('UPDATE inbounds SET stream_settings=? WHERE id=?',(json.dumps(conf),i))
-        c.execute('UPDATE inbounds SET enable=0 WHERE id=9')
         c.commit()
     # Duplicate cover SNI is unsafe (both routes would collide); keep only one.
     with sqlite3.connect(plain) as c:
