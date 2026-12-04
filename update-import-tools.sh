@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Upgrade import/SNI helpers only; NEVER touches the live DB, nginx or services.
+# Upgrade import/SNI and WireGuard profile helpers only; NEVER touches the live DB, nginx or services.
 set -Eeuo pipefail
 umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
@@ -18,9 +18,10 @@ esac
 STAGE=$(mktemp -d /tmp/3x-ui-update.XXXXXXXX)
 BACKUP="/root/3x-ui-import-tools-before-$(date +%Y%m%d-%H%M%S)-$$"
 trap 'rm -rf -- "$STAGE"' EXIT
-names=(db_tool.py stack-manager.sh prepare-import.sh change-sni.sh)
-paths=(/usr/local/lib/3x-ui-setup/db_tool.py /usr/local/sbin/3x-ui-stack-manager /usr/local/sbin/3x-ui-prepare-import /usr/local/sbin/3x-ui-change-sni)
+names=(db_tool.py stack-manager.sh prepare-import.sh change-sni.sh wireguard/setup.sh wireguard/manage.sh)
+paths=(/usr/local/lib/3x-ui-setup/db_tool.py /usr/local/sbin/3x-ui-stack-manager /usr/local/sbin/3x-ui-prepare-import /usr/local/sbin/3x-ui-change-sni /usr/local/sbin/3x-ui-wg-setup /usr/local/sbin/3x-ui-wg)
 for i in "${!names[@]}"; do
+  mkdir -p "$STAGE/$(dirname "${names[$i]}")"
   if [[ -n "$SRC_DIR" ]]; then
     [[ -s "$SRC_DIR/${names[$i]}" ]] || { echo "Отсутствует ${names[$i]}" >&2; exit 1; }
     cp "$SRC_DIR/${names[$i]}" "$STAGE/${names[$i]}"
@@ -48,13 +49,18 @@ manager=re.search(r"^PROJECT_VERSION='([^']+)'",(p/'stack-manager.sh').read_text
 wrapper=re.search(r'^# PROJECT_VERSION=(\S+)',(p/'change-sni.sh').read_text(),re.M)
 if not(version and manager and wrapper and version.group(1)==manager.group(1)==wrapper.group(1)):
     raise SystemExit('Версии загруженных помощников различаются. Отменено.')
+for name in ('wireguard/setup.sh','wireguard/manage.sh'):
+    marker=re.search(r'^# PROJECT_VERSION=(\S+)',(p/name).read_text(),re.M)
+    if not marker or marker.group(1)!=version.group(1):
+        raise SystemExit('Версия WireGuard-помощника отличается: '+name)
 print('Версия инструментов:',version.group(1))
 PY
 mkdir -m 700 -p "$BACKUP"
 for i in "${!paths[@]}"; do
   if [[ -f "${paths[$i]}" ]]; then
+    mkdir -p "$BACKUP/$(dirname "${names[$i]}")"
     cp -a "${paths[$i]}" "$BACKUP/${names[$i]}"
-  elif [[ "${names[$i]}" != change-sni.sh ]]; then
+  elif [[ "${names[$i]}" != change-sni.sh && "${names[$i]}" != wireguard/* ]]; then
     echo "Не найден установленный помощник: ${paths[$i]}" >&2
     exit 1
   fi

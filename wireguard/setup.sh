@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.5-test-local-nodes
+# PROJECT_VERSION=2.9.7-test-wg-profiles
 # Install standalone, kernel WireGuard. This is intentionally separate from 3x-ui/Xray.
 set -Eeuo pipefail
 umask 077
@@ -62,6 +62,17 @@ PEER_SERVER
 PrivateKey = ${priv}
 Address = ${addr}/32
 DNS = 1.1.1.1, 9.9.9.9
+MTU = 1280
+S1 = 0
+S2 = 0
+Jc = 4
+Jmin = 40
+Jmax = 70
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0xc600000001012100003602e77b9126ed8c0a131d87aa872c581ec85f780f202e47331b34b287f9118e30d43bf7afc450><r 16>
 
 [Peer]
 PublicKey = ${SERVER_PUBLIC}

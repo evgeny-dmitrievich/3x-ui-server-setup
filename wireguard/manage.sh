@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.5-test-local-nodes
+# PROJECT_VERSION=2.9.7-test-wg-profiles
 # CLI for root-only WireGuard profiles, exporting via authenticated SSH account.
 set -Eeuo pipefail
 umask 077
@@ -19,6 +19,8 @@ WireGuard — профили без веб-панели (UDP 51820)
   sudo 3x-ui-wg export 'Роутер'     Экспорт одного профиля
   sudo 3x-ui-wg add 'Название'      Создать дополнительный профиль
 
+Новые профили содержат расширенные поля AmneziaWG. Нужен совместимый клиент.
+Существующие файлы не переписываются; export копирует их без изменений.
 Файлы выдаются только через sudo и SSH (1335), НЕ через публичный веб-сайт.
 Из пользовательского терминала можно скачать их командой scp -P 1335.
 HELP
@@ -88,6 +90,17 @@ EOP
 PrivateKey = ${priv}
 Address = ${VPN_PREFIX}.${next}/32
 DNS = 1.1.1.1, 9.9.9.9
+MTU = 1280
+S1 = 0
+S2 = 0
+Jc = 4
+Jmin = 40
+Jmax = 70
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I1 = <b 0xc600000001012100003602e77b9126ed8c0a131d87aa872c581ec85f780f202e47331b34b287f9118e30d43bf7afc450><r 16>
 
 [Peer]
 PublicKey = ${server_pub}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.6-test-service-checks
+# PROJECT_VERSION=2.9.7-test-wg-profiles
 # Stage a copy of a foreign 3x-ui SQLite backup BEFORE panel restore.
 # Never change /etc/x-ui/x-ui.db, active nginx, WireGuard, or SSH.
 set -Eeuo pipefail
