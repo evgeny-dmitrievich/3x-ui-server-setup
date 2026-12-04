@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.9-test-host-sni-fix
+# PROJECT_VERSION=2.9.10-test-domain-to-ip
 # 3x-ui setup v2: preserve panel credentials, paths, and all VPN identities.
 # Maintains the Nginx SNI routes and HTTPS certificates for the imported database.
 set -Eeuo pipefail
 umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-PROJECT_VERSION='2.9.9-test-host-sni-fix'
+PROJECT_VERSION='2.9.10-test-domain-to-ip'
 STATE=/etc/3x-ui-setup/bootstrap.env
 LIVE_DB=/etc/x-ui/x-ui.db
 DB_TOOL=/usr/local/lib/3x-ui-setup/db_tool.py
@@ -108,6 +108,7 @@ usage() {
   3x-ui-after-import --sub-domain subscriptions.example.org
   3x-ui-after-import --previous-http-port 14005
   3x-ui-change-domain                Меню: домен, IP, сертификат, проверка.
+      Пункт 2 при переходе с домена на IP включает auto-sni в одной операции.
   3x-ui-change-sni                   Вывести список и выбрать inbound/SNI.
   3x-ui-change-sni --set 4=top2.example.com
   3x-ui-change-sni --set 2=top1.example.com --set 4=top2.example.com
@@ -227,6 +228,10 @@ plan_cert_names() {
 ensure_cert() {
   CURRENT_STEP='Проверка/выпуск TLS SAN-сертификата'
   local host=$1 mode=$2 email=$3 name ip cert_backup='' args=()
+  local reload_cmd='nginx -t && systemctl reload nginx && systemctl restart x-ui'
+  # The prospective IP certificate is not used by the running domain stack.
+  # Do not restart the domain services before the SQLite/config backup.
+  if [[ "$mode" == ip && "${SSL_MODE:-ip}" == domain ]]; then reload_cmd=':'; fi
   if [[ "$mode" == ip ]]; then
     TARGET_CERT=/root/cert/ip/fullchain.pem
     TARGET_KEY=/root/cert/ip/privkey.pem
@@ -279,7 +284,7 @@ ensure_cert() {
   if [[ "$mode" == domain ]]; then ACME_ECC_ARGS=(--ecc); fi
   if ! "$ACME" --install-cert -d "$host" "${ACME_ECC_ARGS[@]}" \
        --key-file "$TARGET_KEY" --fullchain-file "$TARGET_CERT" \
-       --reloadcmd 'nginx -t && systemctl reload nginx && systemctl restart x-ui'; then
+       --reloadcmd "$reload_cmd"; then
     warn "acme.sh сообщил ошибку установки/перезапуска. Проверяю файлы. Backup: $cert_backup"
   fi
   if ! cert_covers_names "$host" "$TARGET_CERT" "$TARGET_KEY"; then
@@ -398,6 +403,15 @@ apply_stack() {
   validate_host "$new_host" || die 'Некорректный домен или IPv4.'
   local checked_ipv4
   checked_ipv4=$(get_ip) || die 'Не удалось определить публичный IPv4.'
+  # Returning from a managed domain to IP is the same staged migration
+  # as after-import --auto-sni, not a second operation after committing IP.
+  if [[ "$phase" == change && "$new_mode" == ip ]]; then
+    [[ "$new_host" == "$checked_ipv4" ]] || die 'Публичный IPv4 изменился во время проверки; повтори операцию.'
+    if [[ "${SSL_MODE:-ip}" == domain ]]; then
+      IP_AUTO_SNI=1
+      IP_SNI_SEED=$(python3 -c 'import secrets;print(secrets.token_hex(16))')
+    fi
+  fi
   if [[ "$DUAL_STACK_REQUIRED" == 1 ]]; then
     if [[ -z "$PUBLIC_IPV6" ]]; then
       PUBLIC_IPV6=$(curl --noproxy '*' -6fsS --connect-timeout 4 --max-time 10 https://api6.ipify.org | tr -d '[:space:]') ||
@@ -427,7 +441,7 @@ if bad:
   fi
   [[ -s /var/www/3x-ui-landing/index.html ]] || die 'Не найдена страница-заглушка. Проверь файлы установки.' 
   [[ -s /var/www/3x-ui-landing/404.html ]] || die 'Не найдена страница 404. Проверь файлы установки.' 
-  if [[ "$phase" == after-import || ( "$phase" == change && "$new_mode" == domain ) ]]; then
+  if [[ "$phase" == after-import || ( "$phase" == change && ( "$new_mode" == domain || "$IP_AUTO_SNI" == 1 ) ) ]]; then
     # A domain can be activated directly from our managed bootstrap.
     if [[ ! -f "$STREAM_FINAL" || ! -f "$HTTP_CONF" ]]; then
       [[ -f "$STREAM_BOOT" && -L "$HTTP_BOOT_LINK" ]] || die 'Нет ни управляемой, ни временной конфигурации Nginx; чужую конфигурацию не перезаписываем.'
@@ -452,13 +466,13 @@ if bad:
   if [[ "$phase" == after-import ]]; then
     warn 'Сейчас будут настроены адреса подписок, хосты и Nginx. Логин, пароль и пути панели сохранятся.'
     [[ -z "$SUB_DOMAIN_OVERRIDE" ]] || say "Новый адрес подписок: $SUB_DOMAIN_OVERRIDE (адрес панели не меняется принудительно)."
-    if [[ "$IP_AUTO_SNI" == 1 ]]; then
-      warn 'IP-AUTO-SNI: будет выполнен TLS-подбор внешних доменов; REALITY получит новые SNI/target и IP адрес в хостах.'
-    fi
   elif [[ "$phase" == sni ]]; then
     warn 'Будут изменены выбранные SNI, связанные хосты и Nginx.'
   else
     warn 'Сейчас будут обновлены адреса в подписках/хостах, SSL и Nginx. Существующие VPN-ключи не меняются.'
+  fi
+  if [[ "$IP_AUTO_SNI" == 1 ]]; then
+    warn 'IP-AUTO-SNI: несовместимые локальные REALITY SNI/target и связанные хосты будут согласованы в копии базы. После смены адреса потребуются новые ссылки подписок.'
   fi
   read -r -p 'Подтвердить изменения (YES): ' ack
   [[ "$ack" == YES ]] || { say 'Отменено.'; return 0; }
@@ -782,7 +796,7 @@ case "$cmd" in
     printf '\n3x-ui — Управление адресом\nТекущий адрес: %s\n\n' "$OLD_HOST"
     cat <<'MENU'
 1. Добавить или изменить домен
-2. Удалить домен и вернуться на SSL по IP
+2. Удалить домен и вернуться на SSL по IP (автоадаптация SNI)
 3. Перевыпустить SSL-сертификат текущего адреса
 4. Проверить доступность панели
 5. Проверить и включить обязательный IPv4+IPv6 (тест)

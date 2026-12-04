@@ -19,7 +19,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-PROJECT_VERSION = '2.9.9-test-host-sni-fix'
+PROJECT_VERSION = '2.9.10-test-domain-to-ip'
 HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$', re.I)
 PATH_RE = re.compile(r'^/[a-zA-Z0-9_./~%-]*$')
 CERT_RE = re.compile(r'^/[A-Za-z0-9_.\-/]+$')
@@ -695,7 +695,7 @@ def prepare(source, out, domain, cert, key, old_host=None, disable_tuic=False,
                             'Перенос без домена: у этих inbound SNI привязан к прежнему '
                             'домену/локальному TLS: ' + details + '. IP-сертификат не '
                             'подходит для этих SNI. Перенеси DNS на новый сервер либо '
-                            'повтори подготовку с --disable-domain-sni (сохранит '
+                            'повтори подготовку с --auto-sni либо --disable-domain-sni (последний сохранит '
                             'подключения и клиентов, но отключит несовместимые inbound).')
                     if 'enable' not in columns(c,'inbounds'):
                         raise ValueError('Нельзя безопасно отключить несовместимый inbound: нет столбца enable')
