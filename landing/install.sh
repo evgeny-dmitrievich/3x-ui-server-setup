@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.8-test-wg-name-fix
+# PROJECT_VERSION=2.9.9-test-host-sni-fix
 # Install an entirely offline public landing page and the pre-import HTTPS router.
 # Invoked by setup.sh on a CLEAN VPS.
 set -Eeuo pipefail

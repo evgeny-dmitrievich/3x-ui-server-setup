@@ -19,7 +19,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-PROJECT_VERSION = '2.9.8-test-wg-name-fix'
+PROJECT_VERSION = '2.9.9-test-host-sni-fix'
 HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$', re.I)
 PATH_RE = re.compile(r'^/[a-zA-Z0-9_./~%-]*$')
 CERT_RE = re.compile(r'^/[A-Za-z0-9_.\-/]+$')
@@ -234,7 +234,7 @@ def cert_names(c, domain, old_host=None):
         for h in c.execute('SELECT * FROM hosts ORDER BY id'):
             if h['inbound_id'] in tls_ids:
                 add(h['address'])
-                if 'sni' in h.keys(): add(h['sni'])
+                for name in host_sni_names(h): add(name)
     if len(names)>100:
         raise ValueError('Превышено ограничение 100 SAN-имён для одного сертификата')
     return names
@@ -334,7 +334,7 @@ def describe(c, public=None):
         for h in c.execute('SELECT * FROM hosts'):
             if h['inbound_id'] in http_ids:
                 http_names.add(h['address'] or '')
-                if 'sni' in h.keys(): http_names.add(h['sni'] or '')
+                http_names.update(host_sni_names(h))
     for name, items in by_sni.items():
         if name in http_names or len({i['id'] for i in items})>1:
             notes.append(f"SNI {name}: конфликт маршрутов; не добавлен в Nginx")
@@ -386,6 +386,33 @@ def original_host_matches(value, old):
                  owned_name(value.strip().lower(),old.lower())))
 
 
+def host_sni_names(row):
+    """Modern 3x-ui stores the SNI pool as JSON alongside the legacy scalar."""
+    names = []
+    if 'snis' in row.keys() and row['snis'] not in (None, '', 'null'):
+        try: pool = json.loads(row['snis'])
+        except (ValueError, TypeError):
+            raise ValueError(f'Host {row["id"]}: некорректный JSON snis') from None
+        if not isinstance(pool, list) or any(not isinstance(x, str) for x in pool):
+            raise ValueError(f'Host {row["id"]}: некорректный список snis')
+        names.extend(x.strip().lower() for x in pool if x.strip())
+    if 'sni' in row.keys() and row['sni']:
+        names.append(row['sni'].strip().lower())
+    return list(dict.fromkeys(names))
+
+
+def host_sni_updates(cols, name, *, reality=False):
+    """Synchronize both representations; explicit REALITY SNI must win."""
+    updates = {}
+    if 'sni' in cols: updates['sni'] = name
+    if 'snis' in cols:
+        updates['snis'] = json.dumps([name] if name else [], separators=(',', ':'))
+    if reality:
+        for field in ('override_sni_from_address', 'keep_sni_blank', 'sni_shared_random'):
+            if field in cols: updates[field] = 0
+    return updates
+
+
 def update_hosts(c, old, public, routes):
     """Keep client-facing hosts aligned with the actual nginx SNI routes.
 
@@ -414,16 +441,19 @@ def update_hosts(c, old, public, routes):
         alias=mapped_alias(addr,old,public)
         target_address = (sni if owned_name(sni,public.lower()) else public) if sni else (alias or public)
         updates={'address':target_address}
-        if not sni and 'sni' in cols and uses_managed_tls(local_rows[inbound_id]):
-            old_sni=(r['sni'] or '').strip().lower()
-            if old_sni and (is_ipv4_host(old_sni) or original_host_matches(old_sni,old) or owned_name(old_sni,public.lower())):
-                updates['sni']='' if is_ipv4_host(public) else (mapped_alias(old_sni,old,public) or public)
+        if not sni and uses_managed_tls(local_rows[inbound_id]):
+            names=host_sni_names(r)
+            if names and all(is_ipv4_host(n) or original_host_matches(n,old) or owned_name(n,public.lower()) for n in names):
+                mapped=list(dict.fromkeys(mapped_alias(n,old,public) or public for n in names))
+                if is_ipv4_host(public): mapped=[]
+                updates.update(host_sni_updates(cols,mapped[0] if mapped else ''))
+                if 'snis' in cols: updates['snis']=json.dumps(mapped,separators=(',',':'))
         if inbound_id in proxy_ids:
             updates['port']=443
             if inbound_id in route_tls and 'security' in cols:
                 updates['security']='tls'
-            if sni and 'sni' in cols:
-                updates['sni']=sni
+            if sni:
+                updates.update(host_sni_updates(cols,sni,reality=True))
         # Idempotency: don't touch updated_at or rewrite rows when values already match.
         updates={k:v for k,v in updates.items() if k in cols and r[k]!=v}
         if not updates:
@@ -438,7 +468,7 @@ def update_hosts(c, old, public, routes):
         values={'inbound_id':inbound_id,'address':target_address,'port':443}
         if 'remark' in cols: values['remark']='HTTPS 443'
         if 'group_id' in cols: values['group_id']=secrets.token_hex(8)
-        if 'sni' in cols and sni: values['sni']=sni
+        if sni: values.update(host_sni_updates(cols,sni,reality=True))
         if 'security' in cols: values['security']='tls' if inbound_id in route_tls else 'same'
         if 'created_at' in cols: values['created_at']=int(time.time()*1000)
         if 'updated_at' in cols: values['updated_at']=int(time.time()*1000)
@@ -548,6 +578,7 @@ def replace_ip_only_snis(c, public, source_host, *, candidates=None,
             raise ValueError(f'ID {id_}: нельзя автоматически подобрать SNI для {proto}')
     if not has_table(c, 'hosts') or not {'id','inbound_id','address','port','sni'}.issubset(columns(c,'hosts')):
         raise ValueError('Невозможно безопасно обновить адреса и SNI: структура hosts не поддерживается')
+    host_cols=columns(c,'hosts')
     offered = list(candidates if candidates is not None else DEFAULT_COVER_CANDIDATES)
     offered = list(dict.fromkeys(x.strip().lower() for x in offered))
     if not offered or any(not sni_domain(x) for x in offered):
@@ -585,17 +616,17 @@ def replace_ip_only_snis(c, public, source_host, *, candidates=None,
         old_names = set(get_snis(r))
         for h in hosts:
             address = (h['address'] or '').strip().lower()
-            host_sni = (h['sni'] or '').strip().lower()
+            host_names = host_sni_names(h)
             addresses_ok = (not address or address == public or address in old_names or
                             (source_host and owned_name(address, source_host)))
-            snis_ok = (not host_sni or host_sni in old_names or
-                       (source_host and owned_name(host_sni, source_host)))
+            snis_ok = all(n in old_names or (source_host and owned_name(n,source_host)) for n in host_names)
             if not (addresses_ok and snis_ok):
                 raise ValueError(f'Host {h["id"]}: сторонний адрес/SNI; не заменяю автоматически')
             if int(h['port']) != 443:
                 raise ValueError(f'Host {h["id"]}: ожидается внешний порт 443')
-            c.execute('UPDATE hosts SET address=?, sni=? WHERE id=?',
-                      (public, new_sni, h['id']))
+            updates={'address':public,**host_sni_updates(host_cols,new_sni,reality=True)}
+            c.execute('UPDATE hosts SET '+', '.join(k+'=?' for k in updates)+' WHERE id=?',
+                      (*updates.values(),h['id']))
         stream = r['stream']
         reality = stream.get('realitySettings')
         if not isinstance(reality, dict) or not any(k in reality for k in ('target','dest')):
@@ -828,15 +859,16 @@ def change_snis(source, out, public, mappings):
                         raise ValueError(f'Inbound ID {inbound_id}: нет связанных хостов; отменено')
                     for h in hosts:
                         addr=(h['address'] or '').strip().lower()
-                        old_host_sni=(h['sni'] or '').strip().lower()
+                        host_names=host_sni_names(h)
                         if addr not in ('', old_sni, public, new_sni) and not owned_name(addr,public):
                             raise ValueError(f'Host ID {h["id"]}: сторонний адрес; не перезаписываю')
-                        if old_host_sni and old_host_sni not in (old_sni,public,new_sni) and not owned_name(old_host_sni,public):
+                        if any(n not in (old_sni,public,new_sni) and not owned_name(n,public) for n in host_names):
                             raise ValueError(f'Host ID {h["id"]}: сторонний SNI; не перезаписываю')
                         if h['port'] != 443:
                             raise ValueError(f'Host ID {h["id"]}: внешний порт не 443; не перезаписываю')
-                        c.execute('UPDATE hosts SET address=?,sni=? WHERE id=?',
-                                  (new_sni,new_sni,h['id']))
+                        updates={'address':new_sni,**host_sni_updates(columns(c,'hosts'),new_sni,reality=True)}
+                        c.execute('UPDATE hosts SET '+', '.join(k+'=?' for k in updates)+' WHERE id=?',
+                                  (*updates.values(),h['id']))
                 assert_routes_unambiguous(describe(c,public))
             if c.execute('PRAGMA integrity_check').fetchone()[0]!='ok':
                 raise ValueError('Ошибка проверки целостности изменённой копии')
