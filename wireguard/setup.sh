@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.7-test-wg-profiles
+# PROJECT_VERSION=2.9.8-test-wg-name-fix
 # Install standalone, kernel WireGuard. This is intentionally separate from 3x-ui/Xray.
 set -Eeuo pipefail
 umask 077

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.7-test-wg-profiles
+# PROJECT_VERSION=2.9.8-test-wg-name-fix
 # 3x-ui server bootstrap. NO database is needed or imported at this stage.
 # Intended for a NEW Ubuntu VPS. Full source bundle available via --local or GitHub.
 set -Eeuo pipefail
@@ -10,7 +10,7 @@ umask 077
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a UCF_FORCE_CONFFOLD=1
 
-readonly PROJECT_VERSION='2.9.7-test-wg-profiles'
+readonly PROJECT_VERSION='2.9.8-test-wg-name-fix'
 readonly SSH_PORT=1335
 readonly PANEL_PORT=13350
 readonly VERIFY_MARKER=/run/3xui-ssh-verified

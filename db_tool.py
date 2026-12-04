@@ -19,7 +19,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-PROJECT_VERSION = '2.9.7-test-wg-profiles'
+PROJECT_VERSION = '2.9.8-test-wg-name-fix'
 HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$', re.I)
 PATH_RE = re.compile(r'^/[a-zA-Z0-9_./~%-]*$')
 CERT_RE = re.compile(r'^/[A-Za-z0-9_.\-/]+$')

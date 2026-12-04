@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PROJECT_VERSION=2.9.7-test-wg-profiles
+# PROJECT_VERSION=2.9.8-test-wg-name-fix
 # CLI for root-only WireGuard profiles, exporting via authenticated SSH account.
 set -Eeuo pipefail
 umask 077
@@ -60,7 +60,8 @@ case "$mode" in
   add)
     [[ $# == 2 ]] || err 'Нужно указать название профиля.'
     name=$2
-    [[ ${#name} -le 60 && "$name" =~ ^[[:alnum:]А-Яа-яЁё_\ \(\)\.-]+$ ]] || err 'Недопустимое имя (разрешены буквы, цифры, пробелы, скобки, _ и -).'
+    name_pattern='^[[:alnum:]_ ().-]+$'
+    [[ ${#name} -le 60 && "$name" =~ $name_pattern && "$name" =~ [[:alnum:]] && "$name" != .* && "$name" != all ]] || err 'Недопустимое имя (до 60 символов: буквы, цифры, пробелы, скобки, точки, _ и -; нужна буква или цифра; начальная точка и имя all запрещены).'
     [[ ! -e "$DIR/${name}.conf" ]] || err 'Профиль с таким названием уже существует.'
     command -v wg >/dev/null || err 'wireguard-tools не установлен.'
     # Allocate a unique IPv4 from .4 through .254, without changing existing peers.
